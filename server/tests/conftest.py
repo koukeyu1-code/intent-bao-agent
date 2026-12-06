@@ -20,8 +20,8 @@ os.environ["INTENT_BAO_SKIP_WINDOWS_ACL_HARDENING"] = "1"
 # 模块级副作用）都必须落到一次性临时目录，绝不允许测试进程触碰
 # 仓库内的 server/data 正式库。同时清除可能继承的数据库地址。
 os.environ.pop("INTENT_BAO_DATABASE_URL", None)
-_TESTS_TMP_ROOT = Path(tempfile.mkdtemp(prefix="intent-bao-tests-"))
-os.environ.setdefault("INTENT_BAO_DATA_DIR", str(_TESTS_TMP_ROOT / "data"))
+_TESTS_TMP_ROOT = tempfile.TemporaryDirectory(prefix="intent-bao-tests-")
+os.environ["INTENT_BAO_DATA_DIR"] = str(Path(_TESTS_TMP_ROOT.name) / "data")
 
 
 def wait_for_analysis(client, package_id, run_id=None, timeout=30.0):

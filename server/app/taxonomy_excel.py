@@ -85,6 +85,16 @@ def normalize_menu_value(value: Any) -> str:
     return "0" if normalized in {"-0", "+0"} else normalized
 
 
+def combined_display_spec(value: str) -> tuple[float, str] | None:
+    """Read an inch size and resolution from an explicitly combined menu value."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(FHD|QHD|UHD)",
+                         normalize_taxonomy_text(value), flags=re.IGNORECASE | re.ASCII)
+    if match is None:
+        return None
+    size = float(match[1])
+    return (size, match[2].upper()) if 0 < size < float("inf") else None
+
+
 def _issue(
     code: str,
     message: str,

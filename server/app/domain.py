@@ -33,7 +33,10 @@ PACKAGE_STATUSES = [
     "已取消",
 ]
 
-TERMINAL_OBSERVATION_STATUSES = {"已确认", "无法判断", "已被后续版本取代"}
+SUPERSEDED_DRAFT_STATUS = "重跑已取代"
+TERMINAL_OBSERVATION_STATUSES = {
+    "已确认", "无法判断", "已被后续版本取代", SUPERSEDED_DRAFT_STATUS,
+}
 
 
 def formal_status_key(

@@ -39,6 +39,10 @@ def upgrade() -> None:
         if table.name not in _POST_0001_TABLES
     ]
     Base.metadata.create_all(bind=op.get_bind(), tables=tables)
+    # The live metadata also includes 0012's partial indexes. Revision 0008
+    # must first merge status keys and reconcile their historical current rows.
+    for name in ("uq_formal_current_key", "uq_adoption_current_key", "uq_package_active_analysis"):
+        op.execute(f"DROP INDEX IF EXISTS {name}")
 
 
 def downgrade() -> None:

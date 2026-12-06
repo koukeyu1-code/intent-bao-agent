@@ -7,6 +7,7 @@ import {
   buildIntentConfirmPayload,
   computeOverviewMetrics,
   groupFormalIntentsByScope,
+  resolveEvidenceDecision,
 } from "../app/intent-view-models.ts";
 
 const projectRoot = new URL("../", import.meta.url);
@@ -309,7 +310,7 @@ test("keeps P0 planning views on formal statuses and persists workflow actions",
 
   const createIndex = appSource.indexOf("createMeetingPackage(values, requestId)");
   const uploadIndex = appSource.indexOf(
-    "uploadMeetingMaterial(createdId, selected as File)",
+    "uploadMeetingMaterial(createdId, selected as File,",
   );
   const analyzeIndex = appSource.indexOf(
     "analyzeMeetingPackage(createdId)",
@@ -422,7 +423,7 @@ test("wires human review and client guards before workflow persistence", async (
   );
 
   const identityValidationIndex = appSource.indexOf(
-    "const identity = prepareSpeakerIdentity",
+    "prepareSpeakerIdentity(speaker)",
   );
   const identityWriteIndex = appSource.indexOf(
     "await confirmSpeakerIdentity(speaker.id, speaker.version, identity)",
@@ -431,7 +432,7 @@ test("wires human review and client guards before workflow persistence", async (
     identityValidationIndex >= 0 && identityWriteIndex > identityValidationIndex,
     "speaker fields must be validated and normalized before confirmation",
   );
-  assert.match(appSource, /reviewedSpeakerIds\.has\(activeSpeaker\.id\)/);
+  assert.match(appSource, /reviewedSpeakerIds\.get\(activeSpeaker\.id\) === activeSpeaker\.version/);
 
   const platformValidationIndex = appSource.indexOf(
     "const preparedPlatformDraft = platformDraftDirty",
@@ -592,6 +593,22 @@ test("keeps unknown actions from overwriting adoption stage and validates confir
   );
 });
 
+test("evidence displays the selected formal version including an explicitly unknown attitude", () => {
+  const selection = { evidenceId: "e", statusKey: "product" };
+  const draft = { id: "draft", evidenceId: "e", attitude: 4 };
+  const current = { id: "now", ...selection, attitude: null };
+  const previous = { id: "previous", intentId: "product", evidenceId: "e", attitude: 5 };
+  const unknownVersion = { ...previous, id: "prior-unknown", attitude: null };
+  const data = { intents: [draft], formalIntents: [{ ...current, statusKey: "sales", attitude: 1 }, current],
+    history: [previous, unknownVersion] };
+  assert.equal(resolveEvidenceDecision(data, selection), current);
+  assert.equal(resolveEvidenceDecision(data, { ...selection, historyId: previous.id }), previous);
+  assert.equal(resolveEvidenceDecision(data, { ...selection, historyId: unknownVersion.id }), unknownVersion);
+  assert.equal(resolveEvidenceDecision(data, { ...selection, historyId: "missing" }), undefined);
+  assert.equal(resolveEvidenceDecision(data, { ...selection, statusKey: "unrelated" }), undefined);
+  assert.equal(resolveEvidenceDecision({ ...data, formalIntents: [], history: [] }, { evidenceId: "e" }), draft);
+});
+
 test("keeps package scope, stable evidence keys, safe empty states, and loading shell in source contract", async () => {
   const [appSource, apiSource, loginGateSource] = await Promise.all([
     readFile(new URL("../app/intent-bao-app.tsx", import.meta.url), "utf8"),
@@ -616,8 +633,8 @@ test("keeps package scope, stable evidence keys, safe empty states, and loading 
   );
   assert.match(
     appSource,
-    /onEvidence\(item\.evidenceId,\s*item\.intentId\)/,
-    "history evidence must carry its stable status key",
+    /onEvidence\(item\.evidenceId,\s*item\.intentId,\s*item\.id\)/,
+    "history evidence must carry its status key and the selected version",
   );
   assert.match(
     appSource,

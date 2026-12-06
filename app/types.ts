@@ -159,6 +159,7 @@ export interface SpeakerSegment {
 
 export interface Evidence {
   id: string;
+  dataClass?: MeetingPackage["dataClass"];
   meetingId: string;
   meetingTitle: string;
   meetingDate: string;
@@ -207,6 +208,7 @@ export interface IntentObservation {
   decisionImpact: "推动" | "评估" | "把关" | "否决" | "使用" | "未知";
   supportReason: string;
   blocker: string;
+  bottlenecks?: string[];
   highlightSpec?: string;
   status: IntentStatus;
   evidenceId: string;
@@ -274,6 +276,7 @@ export interface HistoryEvent {
   description: string;
   attitude: AttitudeLevel;
   adoptionStage: AdoptionStage;
+  blocker?: string;
   actor: string;
   evidenceId: string;
   version: string;
@@ -299,6 +302,7 @@ export interface DictionaryCollection {
 }
 
 export interface MvpDataset {
+  packageProjects?: { id: string; name: string }[];
   meetings: MeetingPackage[];
   speakers: SpeakerSegment[];
   intents: IntentObservation[];

@@ -28,6 +28,7 @@ class AsrCheckpoints:
         ).encode()).hexdigest()
         self.directory = root / self.fingerprint
         self.directory.mkdir(parents=True, exist_ok=True)
+        os.utime(self.directory, None)
         self.run_id = run_id
 
     def _path(self, job: tuple[int, int, str | None]) -> Path:

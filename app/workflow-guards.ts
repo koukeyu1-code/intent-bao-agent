@@ -1,7 +1,11 @@
-import type {
-  PlatformCascadeSelection,
-  PlatformTaxonomy,
-} from "./platform-taxonomy";
+import {
+  getActivePlatformLeaves,
+  getPlatformLevel,
+  isActivePlatformStatus,
+  type PlatformCascadeSelection,
+  type PlatformTaxonomy,
+  type PlatformTaxonomyLevel,
+} from "./platform-taxonomy.ts";
 import type { AdoptionStage, Evidence, IntentObservation } from "./types";
 
 export interface SpeakerIdentityDraft {
@@ -17,6 +21,12 @@ export interface PlatformDraftInput extends PlatformCascadeSelection {
 }
 
 export type UploadState = "待上传" | "上传中" | "已上传" | "失败";
+
+export function uploadProgressLabel(percent?: number): string {
+  if (percent === undefined) return "上传中";
+  if (percent >= 100) return "等待服务端确认";
+  return `上传中 ${percent}%`;
+}
 
 const ADOPTION_STAGES = new Set<AdoptionStage>([
   "未明确／未进入",
@@ -118,28 +128,32 @@ export function prepareIntentConfirmation(
 
 const cleanOptional = (value?: string) => value?.trim() || undefined;
 
-const activeValues = (
-  technology: PlatformTaxonomy["technologies"][number],
-  levelNumber: 2 | 3,
-) =>
-  technology.levels
-    .find((level) => level.level === levelNumber)
-    ?.values.filter((item) => item.status !== "inactive") ?? [];
+function menuValueKey(value: string) {
+  const text = value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
+  const decimal = /^([+-]?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(text);
+  if (!decimal) return text;
+  const [, sign, integer, fraction = ""] = decimal;
+  const decimals = fraction.replace(/0+$/, "");
+  const magnitude = decimals ? `${integer}.${decimals}` : integer;
+  return sign === "-" && magnitude !== "0" ? `-${magnitude}` : magnitude;
+}
 
-const activeLeafPairs = (
-  technology: PlatformTaxonomy["technologies"][number],
-) => {
-  const persisted = (technology.leaves ?? []).filter(
-    (leaf) => leaf.status !== "inactive",
-  );
-  if (persisted.length) return persisted;
-  return activeValues(technology, 2).flatMap((level2) =>
-    activeValues(technology, 3).map((level3) => ({
-      level2ValueId: level2.id,
-      level3ValueId: level3.id,
-    })),
-  );
-};
+function resolveDraftValue(level: PlatformTaxonomyLevel, id?: string, newName?: string) {
+  if (id) {
+    const value = level.values.find((item) => item.id === id);
+    if (!value || !isActivePlatformStatus(value.status)) {
+      throw new Error("所选平台内容尚未启用或不存在，请重新选择");
+    }
+    return value;
+  }
+  const key = menuValueKey(newName!);
+  const existing = level.values.find((item) => menuValueKey(item.name) === key);
+  if (existing?.status === "inactive") {
+    throw new Error("同名平台内容已停用，请重新选择");
+  }
+  // A pending name can be proposed in a draft, but never selected by ID.
+  return existing;
+}
 
 export function preparePlatformDraftForSave(
   taxonomy: PlatformTaxonomy,
@@ -165,37 +179,37 @@ export function preparePlatformDraftForSave(
   }
 
   const technology = taxonomy.technologies.find(
-    (item) => item.id === technologyId && item.status !== "inactive",
+    (item) => item.id === technologyId && isActivePlatformStatus(item.status),
   );
   if (!technology) {
-    throw new Error("所选技术已停用或不存在，请重新选择");
+    throw new Error("所选技术尚未启用或不存在，请重新选择");
   }
 
-  const level2Exists = level2ValueId
-    ? activeValues(technology, 2).some((item) => item.id === level2ValueId)
-    : true;
-  const level3Exists = level3ValueId
-    ? activeValues(technology, 3).some((item) => item.id === level3ValueId)
-    : true;
-  if (!level2Exists || !level3Exists) {
-    throw new Error("所选平台内容已停用或不存在，请重新选择");
+  const level2 = getPlatformLevel(technology, 2);
+  const level3 = getPlatformLevel(technology, 3);
+  if (!level2 || !level3) {
+    throw new Error("当前技术尚未配置完整的二、三级平台菜单");
   }
-  if (
-    level2ValueId &&
-    level3ValueId &&
-    !activeLeafPairs(technology).some(
-      (leaf) =>
-        leaf.level2ValueId === level2ValueId &&
-        leaf.level3ValueId === level3ValueId,
-    )
-  ) {
-    throw new Error("所选二级与三级内容不能形成有效产品平台");
+  const chosen2 = resolveDraftValue(level2, level2ValueId, level2NewValue);
+  const chosen3 = resolveDraftValue(level3, level3ValueId, level3NewValue);
+  if (chosen2 && chosen3) {
+    const samePair = (leaf: { level2ValueId: string; level3ValueId: string }) =>
+      leaf.level2ValueId === chosen2.id && leaf.level3ValueId === chosen3.id;
+    const existingValues = isActivePlatformStatus(chosen2.status) && isActivePlatformStatus(chosen3.status);
+    const unavailable = existingValues
+      ? !getActivePlatformLeaves(technology).some(samePair)
+      : technology.leaves?.some((leaf) => samePair(leaf) && leaf.status === "inactive");
+    if (unavailable) throw new Error("所选二级与三级内容不能形成有效产品平台");
   }
 
   return {
     technologyId,
-    ...(level2NewValue ? { level2NewValue } : { level2ValueId }),
-    ...(level3NewValue ? { level3NewValue } : { level3ValueId }),
+    ...(chosen2 && isActivePlatformStatus(chosen2.status)
+      ? { level2ValueId: chosen2.id }
+      : { level2NewValue }),
+    ...(chosen3 && isActivePlatformStatus(chosen3.status)
+      ? { level3ValueId: chosen3.id }
+      : { level3NewValue }),
   };
 }
 
@@ -234,4 +248,25 @@ export function pendingUploadIds(
   statuses: Record<string, UploadState>,
 ) {
   return fileIds.filter((id) => statuses[id] !== "已上传");
+}
+
+// Every caller receives the newest outstanding refresh, including callers
+// that use its return value to update an open detail panel.
+export function latestRefresh<T>(load: () => Promise<T>, publish: (value: T) => void) {
+  let latest: Promise<T>;
+  return (): Promise<T> => {
+    const current: Promise<T> = load().then(
+      (value) => {
+        if (current !== latest) return latest;
+        publish(value);
+        return value;
+      },
+      (error: unknown) => {
+        if (current !== latest) return latest;
+        throw error;
+      },
+    );
+    latest = current;
+    return current;
+  };
 }

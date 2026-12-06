@@ -9,25 +9,28 @@ import re
 import shutil
 import time
 import zipfile
+from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 from xml.etree import ElementTree
 
 from fastapi import UploadFile
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, union_all, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from . import models as m
 from .config import Settings
 from .diarization import DiarizationCancelled, DiarizationUnavailable, get_diarizer
 from .domain import (
+    SUPERSEDED_DRAFT_STATUS,
     TERMINAL_OBSERVATION_STATUSES,
     adoption_status_key,
     formal_status_key,
 )
-from .audio_adapters import AsrAdapter, AsrSegment, get_asr_adapter
+from .audio_adapters import AsrAdapter, AsrSegment, MockAsrAdapter, get_asr_adapter
 from .asr_checkpoints import AsrCheckpoints
 from .media_processing import (
     extract_audio_track,
@@ -56,6 +59,7 @@ from .query_visibility import (
 )
 from .seed import TASK_STAGES
 from .taxonomy_service import (
+    TaxonomyServiceError,
     capture_path_snapshot,
     confirm_observation_platform,
 )
@@ -67,6 +71,7 @@ _ALIGNMENT_MAX_SEGMENTS = 4
 _ALIGNMENT_MAX_TARGETS = 8
 _ALIGNMENT_MAX_ATTEMPTS = 7
 _ALIGNMENT_BATCH_TIMEOUT_SECONDS = 480.0
+_SENTENCE_END = re.compile(r"[。！？；\n]|\. ")
 
 
 def _asr_windows(
@@ -110,12 +115,12 @@ def analysis_run_cancel_requested(
 def _raise_if_analysis_cancel_requested(
     session: Session, run: m.AnalysisRun
 ) -> None:
-    if analysis_run_cancel_requested(session, run):
+    if analysis_run_cancel_requested(session, run) or run.status not in {"排队中", "运行中"}:
         raise _AnalysisCancellationRequested
 
 
 def _mark_analysis_run_cancelled(
-    session: Session, run: m.AnalysisRun
+    session: Session, run: m.AnalysisRun, *, replacing: bool = False
 ) -> None:
     now = m.utcnow()
     run.cancel_requested_at = run.cancel_requested_at or now
@@ -132,6 +137,8 @@ def _mark_analysis_run_cancelled(
             task.status = "已取消"
             task.error_message = "由用户取消"
             task.finished_at = task.finished_at or now
+    if replacing:
+        return
     package = session.get(m.MeetingPackage, run.package_id)
     if package is not None and package.status == "分析中":
         another_active_run = session.scalar(
@@ -297,21 +304,59 @@ def cancel_active_analysis_runs(
     return cancelled
 
 
-def finalize_analysis_run_cancellation(
-    session: Session, run: m.AnalysisRun
-) -> m.AnalysisRun | None:
-    """Discard current-stage writes and preserve a requested cancellation."""
-
+def _lock_run_for_finalization(session: Session, run: m.AnalysisRun) -> m.AnalysisRun | None:
     run_id = run.id
     session.rollback()
     current = session.get(m.AnalysisRun, run_id)
-    if current is None or (
-        current.status != "已取消"
-        and current.cancel_requested_at is None
-    ):
-        return None
+    if current is not None:
+        package = session.get(m.MeetingPackage, current.package_id)
+        if package is not None:
+            _lock_package(session, package)
+        session.refresh(current)
+    return current
+
+
+def _finish_locked_cancellation(session: Session, current: m.AnalysisRun) -> m.AnalysisRun:
     _cleanup_cancelled_analysis_run_artifacts(session, current)
     _mark_analysis_run_cancelled(session, current)
+    session.commit()
+    session.refresh(current)
+    return current
+
+
+def finalize_analysis_run_cancellation(session: Session, run: m.AnalysisRun) -> m.AnalysisRun | None:
+    """Discard current-stage writes and preserve a requested cancellation."""
+    current = _lock_run_for_finalization(session, run)
+    if current is None or (current.status != "已取消" and current.cancel_requested_at is None):
+        session.commit()
+        return None
+    return _finish_locked_cancellation(session, current)
+
+
+def finalize_analysis_failure(session: Session, run: m.AnalysisRun, message: str) -> m.AnalysisRun | None:
+    current = _lock_run_for_finalization(session, run)
+    if current is None:
+        return None
+    if current.cancel_requested_at is not None or current.status == "已取消":
+        return _finish_locked_cancellation(session, current)
+    if current.status not in {"排队中", "运行中"}:
+        session.commit()
+        return current
+    _cleanup_cancelled_analysis_run_artifacts(session, current)
+    current.status = "处理失败"
+    current.error_message = message
+    current.finished_at = m.utcnow()
+    package = session.get(m.MeetingPackage, current.package_id)
+    if package is not None:
+        package.status = "处理失败"
+        package.last_error = message
+        package.version += 1
+    for task in session.scalars(select(m.ProcessingTask).where(
+        m.ProcessingTask.analysis_run_id == current.id, m.ProcessingTask.status.in_(("待处理", "处理中")),
+    )):
+        task.status = "处理失败"
+        task.error_message = message
+        task.finished_at = current.finished_at
     session.commit()
     session.refresh(current)
     return current
@@ -365,6 +410,33 @@ def _split_model_materials_for_analysis(
         model_materials,
         fits=fits,
     )
+
+
+def _bisect_intent_batch(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    if len(items) > 1:
+        middle = len(items) // 2
+        return [items[:middle], items[middle:]]
+    if not items:
+        return []
+    item = items[0]
+    content = item.get("content")
+    if not isinstance(content, str) or len(content) < 2:
+        return []
+
+    # 优先在中点附近的句尾分开。窗口限制在正文内部，确保每次重试都缩短。
+    middle = len(content) // 2
+    radius = min(120, len(content) // 4)
+    start = max(0, middle - radius - 1)
+    end = min(len(content) - 1, middle + radius)
+    boundaries = (match.end() for match in _SENTENCE_END.finditer(content, start, end))
+    cut = min(boundaries, key=lambda pos: abs(pos - middle), default=middle)
+    offset = int(item.get("content_offset") or 0)
+    left = {**item, "content": content[:cut], "content_offset": offset,
+            "content_end": offset + cut}
+    right = {**item, "content": content[cut:], "content_offset": offset + cut,
+             "content_end": offset + len(content)}
+    return [[left], [right]]
+
 
 _MODEL_TEXT_READ_LIMIT_BYTES = 512 * 1024
 
@@ -568,7 +640,7 @@ def _build_model_materials(
             "source_material_name": item.safe_name,
         }
         if content is not None and content.strip():
-            summary["content"] = content.strip()
+            summary["content"] = content
             readable_ids.add(item.id)
         materials.append(summary)
 
@@ -663,8 +735,6 @@ def _locate_exact_quote(
         offset = content.find(quote)
         if offset >= 0:
             # Prefer the most precise derived source over a direct text copy.
-            # SRT/VTT content, for example, may occur both in the uploaded file
-            # and in a timed TranscriptSegment; the latter can be replayed.
             priority = 0
             if material.get("start_ms") is not None:
                 priority = 3
@@ -679,6 +749,43 @@ def _locate_exact_quote(
         return None
     _, material, line_no = max(candidates, key=lambda item: item[0])
     return material, line_no
+
+
+def _observations_from_request(
+    result: dict[str, Any],
+    parts: list[dict[str, Any]],
+    original_materials: list[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    """Attach only the evidence actually sent in this successful request."""
+    observations = result.get("observations")
+    if not isinstance(observations, list) or not observations:
+        return
+    scope = []
+    source_fields = ("id", "source_material_file_id", "type", "name")
+    for part in parts:
+        offset = int(part.get("content_offset") or 0)
+        line_offset = int(part.get("source_start_line") or 1) - 1
+        if offset:
+            original = next(
+                (item for item in original_materials
+                 if all(item.get(key) == part.get(key) for key in source_fields)),
+                part,
+            )
+            line_offset += str(original.get("content") or "").count("\n", 0, offset)
+        scope.append({**part, "_line_offset": line_offset})
+    for observation in observations:
+        if not isinstance(observation, dict):
+            continue
+        quote = str(observation.get("quote") or "").strip()
+        located = _locate_exact_quote(scope, quote) if quote else None
+        source_key = None
+        if located:
+            source, _ = located
+            quote_offset = int(source.get("content_offset") or 0) + source["content"].find(quote)
+            source_key = (source.get("source_material_file_id"), source.get("start_ms"),
+                          source.get("end_ms"), source.get("page_no"), source.get("frame_no"),
+                          source.get("source_start_line"), quote_offset)
+        yield {**observation, "_source_scope": scope, "_source_key": source_key}
 
 
 def _optional_non_negative_int(value: Any) -> int | None:
@@ -847,6 +954,7 @@ def _parse_document_stage(
     files: list[m.MaterialFile],
     *,
     parsed_pages: list[m.PdfPageText] | None = None,
+    subtitle_texts: dict[str, str] | None = None,
 ) -> tuple[set[str], list[dict], list[m.TranscriptSegment]]:
     """Extract PDF page text and subtitle segments into derived tables."""
 
@@ -892,12 +1000,24 @@ def _parse_document_stage(
                     )
             item.parse_status = "解析完成"
         elif suffix in {".srt", ".vtt"}:
+            untimed_blocks: list[tuple[int, str]] = []
             try:
-                segments = parse_subtitle(path)
+                segments = parse_subtitle(
+                    path, text=(subtitle_texts or {}).get(item.id), untimed_blocks=untimed_blocks,
+                )
             except (OSError, ValueError) as exc:
                 raise DomainError(
                     422, f"字幕解析失败：{item.safe_name}：{exc}"
                 ) from exc
+            # Fully untimed files keep the original material. Mixed files retain
+            # only the uncued blocks alongside their replayable timed segments.
+            if segments:
+                for line_no, content in untimed_blocks:
+                    extra_materials.append({
+                        "id": item.id, "type": item.material_type, "name": f"{item.safe_name} 第{line_no}行",
+                        "source_material_file_id": item.id, "source_material_type": item.material_type,
+                        "source_material_name": item.safe_name, "source_start_line": line_no, "content": content,
+                    })
             for index, segment in enumerate(segments, 1):
                 transcript = m.TranscriptSegment(
                     analysis_run_id=run.id,
@@ -922,12 +1042,20 @@ def _extend_materials_with_derived(
     transcripts: list[m.TranscriptSegment],
     pages: list[m.PdfPageText],
 ) -> list[dict]:
-    combined = list(model_materials)
     source_by_id = {
         str(item.get("source_material_file_id") or item.get("id")): item
-        for item in combined
+        for item in model_materials
         if item.get("source_material_file_id") or item.get("id")
     }
+    timed_files = {row.material_file_id for row in transcripts if row.text.strip()}
+    combined = [
+        item
+        for item in model_materials
+        if not (
+            item.get("id") in timed_files
+            and Path(item.get("name") or "").suffix.lower() in {".srt", ".vtt"}
+        )
+    ]
     # Keep every derived item so nothing is dropped before the LLM is called.
     # Total size and individual long items are bounded by request splitting.
     parsed_page_keys = {(page.material_file_id, page.page_no) for page in pages}
@@ -1233,7 +1361,7 @@ def _run_identity_stage(
     package: m.MeetingPackage,
     master_data: dict,
     speakers: list[m.SpeakerCluster],
-) -> None:
+) -> str | None:
     if stage_adapter is None or not speakers:
         _update_task(
             session,
@@ -1275,6 +1403,8 @@ def _run_identity_stage(
             )
         ).all()
     ]
+    recommendations = []
+    warning = None
     try:
         def fits(items):
             if hasattr(stage_adapter, "identity_request_fits"):
@@ -1284,7 +1414,6 @@ def _run_identity_stage(
                                                "master_data": master_data}, ensure_ascii=False)) < int(_llm_num_ctx() * .8) - 3_000
 
         batches = split_items_for_request(segments, text_key="text", fits=fits)
-        recommendations = []
         for index, batch in enumerate(batches, 1):
             _raise_if_analysis_cancel_requested(session, run)
             state = {"batch": index, "batches": len(batches), "completed_batches": index - 1,
@@ -1319,32 +1448,20 @@ def _run_identity_stage(
                 # done_reason=length：该批次的身份推荐输出超出 num_predict，
                 # 按片段二分重试并合并推荐，直至每片都能完整生成。
                 try:
-                    return run_identity_batch(batch_items)
+                    recommendations.extend(run_identity_batch(batch_items))
                 except ModelAdapterError as exc:
                     if exc.category != "output_limit" or len(batch_items) <= 1:
                         raise
                     mid = len(batch_items) // 2
-                    return (run_identity_batch_splitting(batch_items[:mid])
-                            + run_identity_batch_splitting(batch_items[mid:]))
+                    run_identity_batch_splitting(batch_items[:mid])
+                    run_identity_batch_splitting(batch_items[mid:])
 
-            try:
-                recommendations.extend(run_identity_batch_splitting(batch))
-            finally:
-                if hasattr(stage_adapter, "set_runtime_hooks"):
-                    stage_adapter.set_runtime_hooks(check_cancelled=None, on_progress=None)
-    except _AnalysisCancellationRequested:
+            run_identity_batch_splitting(batch)
+    except (_AnalysisCancellationRequested, SQLAlchemyError, DomainError):
         raise
     except Exception as exc:
-        _raise_if_analysis_cancel_requested(session, run)
-        reason = f"身份推荐调用失败：{exc}"
-        _update_task(session, run, "身份辅助匹配", status="处理失败",
-                     result_json={"recommendations": 0, "error": reason})
-        task = session.scalar(select(m.ProcessingTask).where(
-            m.ProcessingTask.analysis_run_id == run.id, m.ProcessingTask.stage == "身份辅助匹配"))
-        if task:
-            task.error_message = reason
-        session.commit()
-        raise DomainError(422, reason) from exc
+        reason = str(exc) if isinstance(exc, ModelAdapterError) else type(exc).__name__
+        warning = f"身份推荐未完成（{reason}），请人工核对说话人。"
     _raise_if_analysis_cancel_requested(session, run)
     applied = 0
     for recommendation in recommendations:
@@ -1352,7 +1469,7 @@ def _run_identity_stage(
             (item for item in speakers if item.label == recommendation.speaker_label),
             None,
         )
-        if speaker is None:
+        if speaker is None or speaker.status == "已确认":
             continue
         if recommendation.display_name:
             speaker.recommended_name = recommendation.display_name
@@ -1371,8 +1488,10 @@ def _run_identity_stage(
         run,
         "身份辅助匹配",
         status="已完成",
-        result_json={"recommendations": applied},
+        result_json={"recommendations": applied,
+                     **({"has_warnings": True, "warning": warning} if warning else {})},
     )
+    return warning
 
 
 class _AudioTranscriptionFailure(DomainError):
@@ -1418,6 +1537,8 @@ def _run_audio_stage(
         base_url=asr_settings.base_url,
         model_name=asr_settings.model_name,
     )
+    if isinstance(adapter, MockAsrAdapter) and package.data_scope != "模拟数据":
+        raise DomainError(422, "模拟语音转写仅适用于模拟资料包，请为该资料包配置真实转写服务")
     transcripts: list[m.TranscriptSegment] = []
     file_results: list[dict[str, Any]] = []
     _update_task(session, run, "音轨与转写", status="处理中", progress=0)
@@ -1425,9 +1546,14 @@ def _run_audio_stage(
     session.commit()
     for file_index, target in enumerate(targets):
         _raise_if_analysis_cancel_requested(session, run)
+        source = (settings.data_dir / target.relative_path).resolve()
+        converted = target.material_type == "录屏" or source.suffix.lower() not in {".wav", ".mp3", ".m4a"}
+        converted_path = settings.data_dir / "temp" / f"{run.id}-{target.id}.wav" if converted else None
+        if converted_path is not None and converted_path.resolve() == source:
+            raise DomainError(422, "材料原件不能使用临时音轨路径")
         try:
             file_transcripts, summary = _run_audio_file(
-                session, settings, run, package, target, adapter,
+                session, settings, run, package, target, adapter, converted_path,
                 file_index=file_index, file_count=len(targets),
                 order_offset=len(transcripts),
                 previous_file_results=file_results,
@@ -1477,6 +1603,12 @@ def _run_audio_stage(
             # Persist the failure coordinates before handing it control.
             session.commit()
             raise DomainError(422, reason) from exc
+        finally:
+            if converted_path is not None:
+                try:
+                    converted_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("临时音轨清理失败，将在下次启动重试", exc_info=True)
         transcripts.extend(file_transcripts)
         file_results.append(summary)
         _update_task(
@@ -1509,6 +1641,7 @@ def _run_audio_file(
     package: m.MeetingPackage,
     target: m.MaterialFile,
     adapter: AsrAdapter,
+    converted_path: Path | None,
     *,
     file_index: int,
     file_count: int,
@@ -1519,20 +1652,11 @@ def _run_audio_file(
     transcripts: list[m.TranscriptSegment] = []
     path = (settings.data_dir / target.relative_path).resolve()
     audio_path = path
-    if target.material_type == "录屏":
-        wav_path = settings.data_dir / "temp" / f"{run.id}-{target.id}.wav"
-        if not extract_audio_track(path, wav_path):
-            raise DomainError(
-                422, "FFmpeg不可用或音轨提取失败，无法处理录屏"
-            )
-        audio_path = wav_path
-    elif path.suffix.lower() not in {".wav", ".mp3", ".m4a"}:
-        wav_path = settings.data_dir / "temp" / f"{run.id}-{target.id}.wav"
-        if not extract_audio_track(path, wav_path):
-            raise DomainError(
-                422, "FFmpeg不可用或音频转换失败，无法处理该录音格式"
-            )
-        audio_path = wav_path
+    if converted_path is not None:
+        if not extract_audio_track(path, converted_path):
+            reason = "音轨提取失败，无法处理录屏" if target.material_type == "录屏" else "音频转换失败，无法处理该录音格式"
+            raise DomainError(422, f"FFmpeg不可用或{reason}")
+        audio_path = converted_path
 
     duration_ms = probe_media_duration(audio_path)
     if not duration_ms or duration_ms <= 0:
@@ -2578,6 +2702,31 @@ def _enforce_upload_size(
         )
 
 
+def _lock_package(session: Session, package: m.MeetingPackage) -> None:
+    # SQLite ignores SELECT FOR UPDATE. Reserve the writer before inspecting
+    # the latest run, package state or file totals. No business fields change.
+    session.execute(
+        update(m.MeetingPackage).where(m.MeetingPackage.id == package.id)
+        .values(version=m.MeetingPackage.version, updated_at=m.MeetingPackage.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    session.refresh(package)
+
+
+def _active_package_run(session: Session, package_id: str) -> m.AnalysisRun | None:
+    return session.scalar(select(m.AnalysisRun).where(
+        m.AnalysisRun.package_id == package_id,
+        m.AnalysisRun.status.in_(("排队中", "运行中")),
+    ).execution_options(populate_existing=True))
+
+
+def _ensure_package_accepts_files(session: Session, package: m.MeetingPackage) -> None:
+    if package.status == "已确认":
+        raise DomainError(409, "资料包已确认，无法追加材料")
+    if package.status == "分析中" or _active_package_run(session, package.id) is not None:
+        raise DomainError(409, "资料包正在分析，请等待分析结束后上传")
+
+
 async def save_uploaded_file(
     session: Session,
     settings: Settings,
@@ -2585,6 +2734,7 @@ async def save_uploaded_file(
     upload: UploadFile,
     material_type: str | None,
 ) -> tuple[m.MaterialFile, bool]:
+    _ensure_package_accepts_files(session, package)
     safe_name = _safe_filename(upload.filename or "upload.bin")
     resolved_type = infer_material_type(safe_name, material_type)
     suffix = Path(safe_name).suffix.lower()
@@ -2654,16 +2804,6 @@ async def save_uploaded_file(
         await upload.close()
 
     digest = hasher.hexdigest()
-    duplicate = (
-        session.scalar(
-            select(m.MaterialFile.id).where(
-                m.MaterialFile.package_id == package.id,
-                m.MaterialFile.sha256 == digest,
-                m.MaterialFile.is_deleted.is_(False),
-            )
-        )
-        is not None
-    )
     relative_path = target.relative_to(settings.data_dir).as_posix()
     item = m.MaterialFile(
         id=file_id,
@@ -2677,25 +2817,44 @@ async def save_uploaded_file(
         size_bytes=size,
         parse_status="预检通过",
     )
-    session.add(item)
-    package.status = "待预检"
-    package.version += 1
-    session.commit()
+    try:
+        _lock_package(session, package)
+        _ensure_package_accepts_files(session, package)
+        current_count, current_bytes = _package_upload_usage(session, package.id)
+        if current_count >= MAX_FILES_PER_PACKAGE:
+            raise DomainError(413, f"单个资料包最多允许上传{MAX_FILES_PER_PACKAGE}个文件")
+        _enforce_upload_size(material_type=resolved_type, upload_size=size, existing_package_bytes=current_bytes)
+        duplicate = session.scalar(select(m.MaterialFile.id).where(
+            m.MaterialFile.package_id == package.id, m.MaterialFile.sha256 == digest,
+            m.MaterialFile.is_deleted.is_(False),
+        ).limit(1)) is not None
+        session.add(item)
+        package.status = "待预检"
+        package.version += 1
+        session.commit()
+    except Exception:
+        session.rollback()
+        target.unlink(missing_ok=True)
+        raise
     session.refresh(item)
     return item, duplicate
 
 
-def create_analysis_run(
+class AnalysisSubmission(NamedTuple):
+    run: m.AnalysisRun
+    created: bool
+    cancelled_runs: int
+
+
+def submit_analysis_run(
     session: Session,
     package: m.MeetingPackage,
     *,
     adapter_name: str,
     force: bool,
-    settings: Settings | None = None,
     adapter: IntentModelAdapter | None = None,
-    stage_adapter=None,
-    asr_settings=None,
-) -> m.AnalysisRun:
+    retry_source_id: str | None = None,
+) -> AnalysisSubmission:
     """Validate inputs and persist a run plus its eight stage tasks.
 
     This runs in the request thread so callers receive a run id and can
@@ -2707,23 +2866,19 @@ def create_analysis_run(
             adapter = get_model_adapter(adapter_name)
         except ValueError as exc:
             raise DomainError(422, str(exc)) from exc
+    observed_version = package.version
+    _lock_package(session, package)
     if package.data_scope != "模拟数据" and adapter.name == "mock":
+        session.rollback()
         raise DomainError(
             422, "mock适配器仅用于模拟数据；授权脱敏或真实敏感材料不得伪造分析结果。"
         )
-    if not force:
-        existing = session.scalar(
-            select(m.AnalysisRun)
-            .where(
-                m.AnalysisRun.package_id == package.id,
-                m.AnalysisRun.adapter == adapter.name,
-                m.AnalysisRun.model_name == adapter.model_name,
-                m.AnalysisRun.status.in_(("已完成", "运行中")),
-            )
-            .order_by(m.AnalysisRun.created_at.desc())
-        )
-        if existing:
-            return existing
+    active = _active_package_run(session, package.id)
+    if active and not force:
+        session.commit()
+        if active.adapter != adapter.name or active.model_name != adapter.model_name:
+            raise DomainError(409, "资料包已有另一模型的活动任务，请等待完成或使用强制重跑")
+        return AnalysisSubmission(active, False, 0)
 
     files = session.scalars(
         select(m.MaterialFile).where(
@@ -2731,34 +2886,80 @@ def create_analysis_run(
             m.MaterialFile.is_deleted.is_(False),
         )
     ).all()
-    if not files:
-        package.material_completeness = "资料不完整"
-        package.status = "待补资料／待标注"
-        package.version += 1
-        session.commit()
-        raise DomainError(422, "至少上传一份可分析材料后才能开始分析")
-
     has_pdf = any(Path(item.safe_name).suffix.lower() == ".pdf" for item in files)
     has_recording = any(
         item.material_type in {"录音", "转写稿"} for item in files
     )
     has_screen_recording = any(item.material_type == "录屏" for item in files)
     requires_pdf = has_recording and not has_screen_recording
-    if requires_pdf and not has_pdf and not package.pdf_exception_reason:
-        package.material_completeness = "资料不完整"
-        package.status = "待补资料／待标注"
-        package.version += 1
-        session.commit()
-        raise DomainError(
-            422,
-            "录音或转写稿需要同步上传会议PDF；如确实没有PDF，请先填写例外原因并由负责人确认。",
+    missing_material = None
+    if not files:
+        missing_material = "至少上传一份可分析材料后才能开始分析"
+    elif requires_pdf and not has_pdf and not package.pdf_exception_reason:
+        missing_material = "录音或转写稿需要同步上传会议PDF；如确实没有PDF，请先填写例外原因并由负责人确认。"
+    if missing_material:
+        # 首次分析可提示补资料。重跑被拒时保留正在分析的资料包状态。
+        active_run = select(m.AnalysisRun.id).where(
+            m.AnalysisRun.package_id == package.id,
+            m.AnalysisRun.status.in_(("排队中", "运行中")),
+            m.AnalysisRun.cancel_requested_at.is_(None),
+        ).exists()
+        session.execute(
+            update(m.MeetingPackage)
+            .where(
+                m.MeetingPackage.id == package.id,
+                m.MeetingPackage.version == package.version,
+                ~active_run,
+            )
+            .values(
+                material_completeness="资料不完整", status="待补资料／待标注",
+                version=m.MeetingPackage.version + 1,
+            )
+            .execution_options(synchronize_session=False)
         )
+        session.commit()
+        raise DomainError(422, missing_material)
+    fingerprint = hashlib.sha256(json.dumps(
+        sorted((item.id, item.sha256, item.material_type) for item in files),
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    # A retry of the same origin, or overlapping force requests that both saw
+    # the previous generation, share the replacement. Once its worker starts,
+    # a fresh deliberate force request can supersede it again.
+    if (force and active and active.force_source and active.material_fingerprint == fingerprint
+            and active.adapter == adapter.name and active.model_name == adapter.model_name
+            and (active.worker_started_at is None or observed_version != package.version
+                 or retry_source_id == active.force_source)):
+        session.commit()
+        return AnalysisSubmission(active, False, 0)
+    if active is None:
+        latest = session.scalar(select(m.AnalysisRun).where(m.AnalysisRun.package_id == package.id)
+                                .order_by(m.AnalysisRun.created_at.desc(), m.AnalysisRun.id.desc()).limit(1))
+        same_replacement = latest and latest.force_source and (
+            retry_source_id == latest.force_source or observed_version != package.version
+        )
+        if (latest and latest.status == "已完成" and latest.cancel_requested_at is None
+                and latest.adapter == adapter.name and latest.model_name == adapter.model_name
+                and latest.material_fingerprint == fingerprint and (not force or same_replacement)):
+            session.commit()
+            return AnalysisSubmission(latest, False, 0)
+
+    if active is not None:
+        _mark_analysis_run_cancelled(session, active, replacing=True)
+        session.flush()
+    force_source = None
+    if force:
+        predecessor = active if active is not None else latest
+        force_source = retry_source_id or (predecessor.id if predecessor is not None else package.id)
     package.material_completeness = "完整"
+    package.last_error = None
 
     run = m.AnalysisRun(
         package_id=package.id,
         adapter=adapter.name,
         model_name=adapter.model_name,
+        material_fingerprint=fingerprint,
+        force_source=force_source,
         status="运行中",
         started_at=m.utcnow(),
     )
@@ -2781,7 +2982,25 @@ def create_analysis_run(
     package.version += 1
     session.commit()
     session.refresh(run)
-    return run
+    return AnalysisSubmission(run, True, int(active is not None))
+
+
+def create_analysis_run(
+    session: Session, package: m.MeetingPackage, *, adapter_name: str, force: bool,
+    settings: Settings | None = None, adapter: IntentModelAdapter | None = None,
+    stage_adapter=None, asr_settings=None,
+) -> m.AnalysisRun:
+    return submit_analysis_run(session, package, adapter_name=adapter_name, force=force, adapter=adapter).run
+
+
+def claim_analysis_execution(session: Session, run: m.AnalysisRun) -> bool:
+    claimed = session.execute(update(m.AnalysisRun).where(
+        m.AnalysisRun.id == run.id, m.AnalysisRun.status.in_(("排队中", "运行中")),
+        m.AnalysisRun.worker_started_at.is_(None), m.AnalysisRun.cancel_requested_at.is_(None),
+    ).values(worker_started_at=m.utcnow(), status="运行中").execution_options(synchronize_session=False))
+    session.commit()
+    session.refresh(run)
+    return claimed.rowcount == 1
 
 
 def execute_analysis_run(
@@ -2792,6 +3011,7 @@ def execute_analysis_run(
     adapter: IntentModelAdapter | None = None,
     stage_adapter=None,
     asr_settings=None,
+    execution_claimed: bool = False,
 ) -> m.AnalysisRun:
     """Run the stage pipeline for an already-created analysis run.
 
@@ -2799,6 +3019,9 @@ def execute_analysis_run(
     compatibility).  Each stage persists its own result_json so a client can
     poll ``/api/meeting-packages/{id}/tasks`` for live progress.
     """
+    if not execution_claimed and not claim_analysis_execution(session, run):
+        if run.cancel_requested_at is None and run.status != "已取消":
+            return run
     if analysis_run_cancel_requested(session, run):
         cancelled_run = finalize_analysis_run_cancellation(session, run)
         if cancelled_run is not None:
@@ -2825,6 +3048,7 @@ def execute_analysis_run(
         }
         for item in files
     ]
+    identity_warning = None
     readable_material_ids: set[str] = set()
     master_data: dict[str, list[dict[str, Any]]] = {}
     if adapter.name != "mock":
@@ -2871,6 +3095,11 @@ def execute_analysis_run(
             parsed_readable, extra_materials, parsed_transcripts = (
                 _parse_document_stage(
                     session, settings, run, package, list(files), parsed_pages=pages,
+                    subtitle_texts={
+                        item["id"]: item["content"]
+                        for item in model_materials
+                        if "content" in item and Path(item["name"]).suffix.lower() in {".srt", ".vtt"}
+                    },
                 )
             )
             readable_material_ids |= parsed_readable
@@ -3007,59 +3236,31 @@ def execute_analysis_run(
                         if hasattr(adapter, "set_runtime_hooks"):
                             adapter.set_runtime_hooks(check_cancelled=None, on_progress=None)
 
-                def _split_single_material_item(item):
-                    """把单条材料按句子边界对半切开（保留来源 id 与偏移）。"""
-                    content = str(item.get("content") or "")
-                    if len(content) < 200:
-                        return []
-                    midpoint = len(content) // 2
-                    window_start = max(0, midpoint - 120)
-                    cut = 0
-                    window = content[window_start:midpoint + 120]
-                    for separator in ("。", "！", "？", "；", "\n", ". "):
-                        index = window.rfind(separator)
-                        if index != -1:
-                            cut = max(cut, window_start + index + len(separator))
-                    if cut <= 0:
-                        cut = midpoint
-                    base_offset = int(item.get("content_offset") or 0)
-                    return [
-                        {**item, "content": content[:cut]},
-                        {**item, "content": content[cut:],
-                         "content_offset": base_offset + cut},
-                    ]
-
-                def run_intent_batch_splitting(batch_items):
-                    # done_reason=length 说明该批次的观察输出超出 num_predict：
-                    # 先按材料项二分；单项（如整份纪要）仍超限时按文本对半
-                    # 切开重试，直至每片都能完整生成。对估算误差免疫。
+                pending = [batch]
+                while pending:
+                    parts = pending.pop()
+                    _raise_if_analysis_cancel_requested(session, run)
                     try:
-                        return run_intent_batch(batch_items)
+                        batch_result = run_intent_batch(parts)
                     except ModelAdapterError as exc:
                         if exc.category != "output_limit":
                             raise
-                        halves = None
-                        if len(batch_items) > 1:
-                            mid = len(batch_items) // 2
-                            halves = (batch_items[:mid], batch_items[mid:])
-                        elif len(batch_items) == 1:
-                            fragments = _split_single_material_item(batch_items[0])
-                            if fragments:
-                                halves = (fragments[:1], fragments[1:])
+                        halves = _bisect_intent_batch(parts)
                         if not halves:
                             raise
-                        left = run_intent_batch_splitting(halves[0])
-                        right = run_intent_batch_splitting(halves[1])
-                        merged = dict(left)
-                        merged["observations"] = (
-                            list(left.get("observations") or [])
-                            + list(right.get("observations") or [])
-                        )
-                        if left.get("usage") or right.get("usage"):
-                            merged["usage"] = {**(left.get("usage") or {}), **(right.get("usage") or {})}
-                        return merged
-
-                batch_result = run_intent_batch_splitting(batch)
+                        pending.extend(reversed(halves))
+                        continue
+                    merged_observations.extend(
+                        _observations_from_request(batch_result, parts, model_materials)
+                    )
+                    usage = batch_result.get("usage")
+                    if isinstance(usage, dict):
+                        for key, value in usage.items():
+                            if isinstance(value, (int, float)):
+                                merged_usage[key] = merged_usage.get(key, 0) + value
+                            else:
+                                merged_usage.setdefault(key, value)
+                    base_result = batch_result
                 _raise_if_analysis_cancel_requested(session, run)
                 _update_task(session, run, "意向抽取", status="处理中",
                              progress=5 + int(90 * batch_index / total_batches),
@@ -3067,42 +3268,6 @@ def execute_analysis_run(
                                           "batches": total_batches, "completed_batches": batch_index,
                                           "last_activity_at": m.utcnow().isoformat()})
                 session.commit()
-                observations = batch_result.get("observations") or []
-                if not isinstance(observations, list):
-                    observations = []
-                scope = []
-                for part in batch:
-                    offset = int(part.get("content_offset") or 0)
-                    source = next((item for item in model_materials
-                                   if all(item.get(key) == part.get(key) for key in
-                                          ("id", "source_material_file_id", "type", "name"))), part)
-                    scope.append({**part, "_line_offset": str(source.get("content") or "").count("\n", 0, offset)})
-                for observation in observations:
-                    if not isinstance(observation, dict):
-                        continue
-                    quote = str(observation.get("quote") or "").strip()
-                    located = _locate_exact_quote(scope, quote) if quote else None
-                    source_key = None
-                    if located:
-                        source, line_no = located
-                        source_key = (source.get("source_material_file_id"),
-                                      source.get("start_ms"), source.get("end_ms"),
-                                      source.get("page_no"), source.get("frame_no"),
-                                      int(source.get("content_offset") or 0) + str(source.get("content") or "").find(quote))
-                    # Source scope comes from the request we actually sent. Never
-                    # let a later batch cite the first identical quote in another file.
-                    merged_observations.append({**observation, "_source_scope": scope,
-                                                "_source_key": source_key})
-                usage = batch_result.get("usage")
-                if isinstance(usage, dict):
-                    for key, value in usage.items():
-                        if isinstance(value, (int, float)):
-                            merged_usage[key] = (
-                                merged_usage.get(key, 0) + value
-                            )
-                        else:
-                            merged_usage.setdefault(key, value)
-                base_result = batch_result
 
             # Collapse accidental duplicates while keeping distinct quotes and
             # interpretations (a repeated sentence can still be two records).
@@ -3175,7 +3340,7 @@ def execute_analysis_run(
                         )
                     ).all()
                 )
-            _run_identity_stage(
+            identity_warning = _run_identity_stage(
                 session,
                 stage_adapter,
                 run,
@@ -3201,6 +3366,7 @@ def execute_analysis_run(
         }
         result_summary = {
             **safe_adapter_summary,
+            **({"warnings": [identity_warning]} if identity_warning else {}),
             "speaker_count": speaker_count,
             "observation_count": observation_count,
             "unresolved_count": len(unresolved),
@@ -3226,16 +3392,51 @@ def execute_analysis_run(
         # 新任务成功后，同包旧任务的未确认草稿被本次结果取代，避免新旧
         # 两套观察同时进入待确认列表、导出与计数；已人工确认/无法判断的
         # 历史行保持原状（审计留痕）。
+        # 人工整理会把正式观察重新置为待确认；正式版本的证据不能随重跑隐藏。
+        historical_sources = [
+            select(m.ConfirmationRecord.target_id).where(
+                m.ConfirmationRecord.target_type == "raw_intent_observation",
+                m.ConfirmationRecord.action.in_(("确认", "无法判断")),
+                m.ConfirmationRecord.target_id.in_(
+                    select(m.RawIntentObservation.id).where(
+                        m.RawIntentObservation.package_id == package.id
+                    )
+                ),
+            )
+        ]
+        for model in (m.FormalIntentStatus, m.AdoptionStageState):
+            sources = func.json_each(model.source_observation_ids).table_valued(
+                "value", joins_implicitly=True,
+            )
+            historical_sources.append(
+                select(sources.c.value)
+                .select_from(model, sources)
+                .where(model.customer_id == package.customer_id)
+            )
+        completed_runs = select(m.AnalysisRun.id).where(
+            m.AnalysisRun.package_id == package.id,
+            m.AnalysisRun.id != run.id,
+            m.AnalysisRun.status == "已完成",
+            m.AnalysisRun.cancel_requested_at.is_(None),
+        )
         session.execute(
             update(m.RawIntentObservation)
             .where(
                 m.RawIntentObservation.package_id == package.id,
-                m.RawIntentObservation.analysis_run_id != run.id,
+                or_(
+                    m.RawIntentObservation.analysis_run_id.is_(None),
+                    m.RawIntentObservation.analysis_run_id.in_(completed_runs),
+                ),
                 ~m.RawIntentObservation.status.in_(
                     TERMINAL_OBSERVATION_STATUSES
                 ),
             )
-            .values(status="已被后续版本取代")
+            .values(
+                status=case(
+                    (m.RawIntentObservation.id.in_(union_all(*historical_sources)), "已被后续版本取代"),
+                    else_=SUPERSEDED_DRAFT_STATUS,
+                )
+            )
             .execution_options(synchronize_session=False)
         )
         package.status = (
@@ -3251,34 +3452,9 @@ def execute_analysis_run(
             return cancelled_run
         raise DomainError(409, "分析任务已停止")
     except Exception as exc:
-        cancelled_run = finalize_analysis_run_cancellation(session, run)
-        if cancelled_run is not None:
-            return cancelled_run
-        failed_run = session.get(m.AnalysisRun, run.id)
-        failed_package = session.get(m.MeetingPackage, package.id)
-        if failed_run:
-            # 与取消同样清理本次任务的草稿：失败运行产出的观察/证据/对齐/
-            # 转写不清理会留在库里成为隐藏行，既占空间又容易被无可见性
-            # 过滤的查询误统计。已确认与正式状态引用的行受保护不动。
-            _cleanup_cancelled_analysis_run_artifacts(session, failed_run)
-            failed_run.status = "处理失败"
-            failed_run.error_message = str(exc)
-            failed_run.finished_at = m.utcnow()
-        if failed_package:
-            failed_package.status = "处理失败"
-            failed_package.last_error = str(exc)
-            failed_package.version += 1
-        open_tasks = session.scalars(
-            select(m.ProcessingTask).where(
-                m.ProcessingTask.analysis_run_id == run.id,
-                m.ProcessingTask.status.in_(("待处理", "处理中")),
-            )
-        ).all()
-        for task in open_tasks:
-            task.status = "处理失败"
-            task.error_message = str(exc)
-            task.finished_at = m.utcnow()
-        session.commit()
+        terminal = finalize_analysis_failure(session, run, str(exc))
+        if terminal and terminal.status in {"已取消", "已完成"}:
+            return terminal
         if isinstance(exc, DomainError):
             raise
         raise DomainError(500, f"AI分析失败：{exc}") from exc
@@ -3301,18 +3477,9 @@ def run_analysis(
     instead; this helper keeps the previous blocking behaviour available to
     callers that intentionally wait for completion in one call.
     """
-    run = create_analysis_run(
-        session,
-        package,
-        adapter_name=adapter_name,
-        force=force,
-        settings=settings,
-        adapter=adapter,
-        stage_adapter=stage_adapter,
-        asr_settings=asr_settings,
-    )
-    if run.status == "已完成":
-        # A completed run was reused because force=False.
+    submission = submit_analysis_run(session, package, adapter_name=adapter_name, force=force, adapter=adapter)
+    run = submission.run
+    if not submission.created:
         return run
     return execute_analysis_run(
         session,
@@ -3640,10 +3807,24 @@ def confirm_observation(
     observation: m.RawIntentObservation,
     payload: IntentConfirmRequest,
 ) -> tuple[m.RawIntentObservation, m.FormalIntentStatus]:
-    if observation.version != payload.version:
+    # Claim the reviewed version before reading the formal/adoption histories.
+    # This also serializes writers for different observations of the same
+    # business key on SQLite. The version advances only on a successful commit.
+    session.flush()
+    claimed = session.execute(
+        update(m.RawIntentObservation).where(
+            m.RawIntentObservation.id == observation.id,
+            m.RawIntentObservation.version == payload.version,
+            m.RawIntentObservation.status != SUPERSEDED_DRAFT_STATUS,
+        ).values(
+            version=m.RawIntentObservation.version, updated_at=m.RawIntentObservation.updated_at,
+        ).execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
         raise DomainError(
-            409, f"意向观察已被更新，请刷新后重试（当前版本{observation.version}）"
+            409, "意向观察已被更新或已由新任务取代，请刷新后重试"
         )
+    session.expire_all()
     if observation.function_id is None:
         raise DomainError(422, "客户职能尚未确认，不能形成正式职能状态")
     if observation.analysis_run_id is not None:
@@ -3803,6 +3984,7 @@ def confirm_observation(
     )
     if previous and becomes_current:
         previous.is_current = False
+        session.flush()
         for previous_observation_id in previous.source_observation_ids or []:
             previous_observation = session.get(
                 m.RawIntentObservation, previous_observation_id
@@ -3873,15 +4055,21 @@ def confirm_observation(
     session.add(formal)
     session.flush()
     if formal.generic_platform_id:
-        capture_path_snapshot(
-            session,
-            target_type="formal_intent_status",
-            target_id=formal.id,
-            technology_id=formal.technology_id,
-            generic_platform_id=formal.generic_platform_id,
-            actor=payload.actor,
-            version_no=formal.version_no,
-        )
+        try:
+            capture_path_snapshot(
+                session,
+                target_type="formal_intent_status",
+                target_id=formal.id,
+                technology_id=formal.technology_id,
+                generic_platform_id=formal.generic_platform_id,
+                actor=payload.actor,
+                version_no=formal.version_no,
+            )
+        except TaxonomyServiceError:
+            # An AI proposal can bypass the platform draft. Its failed path
+            # validation must also undo the new formal and its predecessor.
+            session.rollback()
+            raise
     after = {
         "attitude_level": payload.attitude_level,
         "is_supporter": payload.is_supporter,
@@ -3962,6 +4150,7 @@ def confirm_observation(
         )
         if previous_adoption and adoption_becomes_current:
             previous_adoption.is_current = False
+            session.flush()
         previous_adoption_by_effective_date = max(
             (
                 item

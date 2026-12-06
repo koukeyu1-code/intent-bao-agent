@@ -13,7 +13,9 @@ from .database import Database
 from .model_adapters import get_model_adapter
 from .model_settings import ModelSettingsStore
 from .services import (
+    claim_analysis_execution,
     execute_analysis_run,
+    finalize_analysis_failure,
     finalize_analysis_run_cancellation,
 )
 from .stage_adapters import get_stage_adapter
@@ -48,15 +50,16 @@ class AnalysisQueue:
         self._queued_or_running: set[str] = set()
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(
-            target=self._run_loop,
-            name="intent-bao-analysis-worker",
-            daemon=True,
-        )
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="intent-bao-analysis-worker",
+                daemon=True,
+            )
+            self._thread.start()
         logger.info("后台分析Worker已启动")
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -145,10 +148,9 @@ class AnalysisQueue:
             run = session.get(m.AnalysisRun, run_id)
             if run is None:
                 return
-            if run.cancel_requested_at is not None:
-                finalize_analysis_run_cancellation(session, run)
-                return
-            if run.status in {"已取消", "已完成", "处理失败"}:
+            if not claim_analysis_execution(session, run):
+                if run.cancel_requested_at is not None or run.status == "已取消":
+                    finalize_analysis_run_cancellation(session, run)
                 return
             try:
                 if adapter is None:
@@ -162,45 +164,14 @@ class AnalysisQueue:
                     adapter=adapter,
                     stage_adapter=stage_adapter,
                     asr_settings=asr_settings,
+                    execution_claimed=True,
                 )
             except Exception as exc:
                 # Resolution or execution failures must surface as a failed
                 # run so polling clients see a terminal state, not a hang.
-                session.rollback()
-                current = session.get(m.AnalysisRun, run_id)
-                if current is not None and (
-                    current.cancel_requested_at is not None
-                    or current.status == "已取消"
-                ):
-                    finalize_analysis_run_cancellation(session, current)
+                current = finalize_analysis_failure(session, run, str(exc)[:500])
+                if current and current.status in {"已取消", "已完成"}:
                     return
-                if (
-                    current is not None
-                    and current.status not in {"已取消", "已完成", "处理失败"}
-                ):
-                    current.status = "处理失败"
-                    current.error_message = str(exc)[:500]
-                    current.finished_at = current.finished_at or m.utcnow()
-                    package = session.get(
-                        m.MeetingPackage, current.package_id
-                    )
-                    if package is not None:
-                        package.status = "处理失败"
-                        package.last_error = str(exc)[:500]
-                        package.version += 1
-                    open_tasks = session.scalars(
-                        select(m.ProcessingTask).where(
-                            m.ProcessingTask.analysis_run_id == run_id,
-                            m.ProcessingTask.status.in_(
-                                ("待处理", "处理中")
-                            ),
-                        )
-                    ).all()
-                    for task in open_tasks:
-                        task.status = "处理失败"
-                        task.error_message = str(exc)[:500]
-                        task.finished_at = m.utcnow()
-                    session.commit()
                 raise
 
 

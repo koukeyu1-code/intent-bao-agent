@@ -15,6 +15,7 @@ from sqlalchemy import create_engine, inspect, text
 
 from . import auth, models  # noqa: F401  Ensure every table is in Base.metadata.
 from .database import Base
+from .local_retention import prune_migration_backups
 
 
 logger = logging.getLogger(__name__)
@@ -164,6 +165,8 @@ def migrate_database(server_dir: Path, database_url: str) -> SchemaMigrationResu
             f"数据库升级失败，应用已停止启动：{exc}"
         ) from exc
 
+    if backup_path is not None:
+        prune_migration_backups(sqlite_path)
     return SchemaMigrationResult(expected_revision, backup_path, True)
 
 

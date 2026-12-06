@@ -18,6 +18,7 @@ import type {
 import {
   assertConfirmedStage,
   buildIntentConfirmPayload,
+  intentBottlenecks,
 } from "./intent-view-models";
 import {
   bearerHeaders,
@@ -37,6 +38,13 @@ export class ApiClientError extends Error {
   }
 }
 
+export class WriteOutcomeUnknownError extends ApiClientError {
+  constructor(reason: string, status = 0) {
+    super(`${reason}，服务可能已处理，结果未知，请刷新核对后再操作`, status);
+    this.name = "WriteOutcomeUnknownError";
+  }
+}
+
 const notifyUnauthorized = (status: number) => {
   if (status === 401 && typeof window !== "undefined") {
     clearAccessToken();
@@ -44,27 +52,18 @@ const notifyUnauthorized = (status: number) => {
   }
 };
 
-const functionIdByName: Record<string, string> = {
-  产品: "function-product",
-  采购: "function-purchase",
-  开发: "function-development",
-  PM: "function-pm",
-  品质: "function-quality",
-};
-
-const customerIdByName: Record<string, string> = {
-  客户A: "customer-a",
-  客户B: "customer-b",
-  客户C: "customer-c",
-  客户D: "customer-d",
-  客户E: "customer-e",
-};
+function resolveDictionaryId(items: DictionaryCollection["customers"], value: string): string {
+  const item = items.find((item) => item.id === value) ?? items.find((item) => item.name === value);
+  if (!item) throw new Error(`主数据中找不到“${value}”，请刷新后重新选择`);
+  return item.id;
+}
 
 // 读请求默认超时；写请求（POST/PATCH/PUT/DELETE）默认放宽到 20 秒——
 // 本机模型分析期间后端响应变慢，3.5 秒会在服务端已写入的情况下提示
 // "创建失败"，诱发重复建包或版本冲突。
 const DEFAULT_READ_TIMEOUT_MS = 8000;
 const DEFAULT_WRITE_TIMEOUT_MS = 20_000;
+const DATASET_REFRESH_TIMEOUT_MS = 30_000;
 
 const defaultTimeoutFor = (init?: RequestInit): number => {
   const method = (init?.method ?? "GET").toUpperCase();
@@ -79,6 +78,7 @@ const request = async <T>(
   timeoutMs?: number,
 ): Promise<T> => {
   const method = (init?.method ?? "GET").toUpperCase();
+  const isWrite = method !== "GET" && method !== "HEAD";
   const effectiveTimeout = timeoutMs ?? defaultTimeoutFor(init);
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), effectiveTimeout);
@@ -107,20 +107,20 @@ const request = async <T>(
           : rawDetail !== undefined && rawDetail !== null
             ? JSON.stringify(rawDetail)
             : `API ${response.status}`;
+      if (isWrite && response.status >= 500) throw new WriteOutcomeUnknownError(reason, response.status);
       throw new ApiClientError(reason, response.status);
     }
     return (await response.json()) as T;
   } catch (error) {
     // 超时中止：写请求的结果未知（服务端可能已写入），必须提示用户
     // 刷新核对而不是引导盲目重试；读请求重试是安全的。
-    if (error instanceof DOMException && error.name === "AbortError") {
-      throw new ApiClientError(
-        method === "GET" || method === "HEAD"
-          ? `请求超时（${Math.round(effectiveTimeout / 1000)}秒），请稍后刷新重试`
-          : `请求超时（${Math.round(effectiveTimeout / 1000)}秒）：服务可能已处理，结果未知，请刷新核对后再操作`,
-        0,
-      );
+    if (controller.signal.aborted) {
+      const reason = `请求超时（${Math.round(effectiveTimeout / 1000)}秒）`;
+      if (isWrite) throw new WriteOutcomeUnknownError(reason);
+      throw new ApiClientError(`${reason}，请稍后刷新重试`, 0);
     }
+    if (isWrite && error instanceof TypeError) throw new WriteOutcomeUnknownError("网络连接中断");
+    if (isWrite && error instanceof SyntaxError) throw new WriteOutcomeUnknownError("服务端响应无法解析");
     throw error;
   } finally {
     window.clearTimeout(timer);
@@ -401,17 +401,21 @@ export const loadBootstrapDataset = async (): Promise<MvpDataset> => {
   const [data, formalResponse, platformTaxonomy] = await Promise.all([
     request<
       Partial<MvpDataset> & {
+        project?: { id: string; name: string };
         meeting_packages?: { items?: MeetingPackage[] };
         master_data?: DictionaryCollection;
       }
-    >("/bootstrap", undefined, 30_000),
+    >("/bootstrap", undefined, DATASET_REFRESH_TIMEOUT_MS),
     request<{ items: FormalStatusApiItem[]; total: number }>(
       "/formal-intent-statuses?current_only=true",
+      undefined,
+      DATASET_REFRESH_TIMEOUT_MS,
     ),
-    loadPlatformTaxonomy(),
+    loadPlatformTaxonomy(DATASET_REFRESH_TIMEOUT_MS),
   ]);
   const normalized: Partial<MvpDataset> = {
     ...data,
+    packageProjects: data.packageProjects ?? (data.project?.id ? [data.project] : []),
     meetings: data.meetings ?? data.meeting_packages?.items,
     dictionaries: data.dictionaries ?? data.master_data,
     // API mode must never silently mix the built-in demo competitor records
@@ -445,6 +449,11 @@ export const loadBootstrapDataset = async (): Promise<MvpDataset> => {
   ) {
     throw new Error("API数据结构不完整");
   }
+  const meetingScope = new Map(normalized.meetings.map((meeting) => [meeting.id, meeting.dataClass]));
+  normalized.evidence = normalized.evidence.map((item) => ({
+    ...item,
+    dataClass: item.dataClass ?? meetingScope.get(item.meetingId),
+  }));
   return normalized as MvpDataset;
 };
 
@@ -460,10 +469,7 @@ export const updateIntentStatus = async (
         version: intent.version ?? 1,
         suggested_attitude: intent.attitude,
         suggested_adoption_stage: intent.adoptionStage,
-        bottlenecks:
-          intent.blocker && intent.blocker !== "暂无明确卡点"
-            ? [intent.blocker]
-            : [],
+        bottlenecks: intentBottlenecks(intent),
         uncertainty_reason: "退回补充：需要补齐材料或修正AI建议后再确认",
         status: "退回补充",
       }),
@@ -502,10 +508,7 @@ export const updateIntentSuggestion = async (
       suggested_adoption_stage: intent.adoptionStage,
       support_reason: intent.supportReason,
       highlight_spec: intent.highlightSpec ?? null,
-      bottlenecks:
-        intent.blocker && intent.blocker !== "暂无明确卡点"
-          ? [intent.blocker]
-          : [],
+      bottlenecks: intentBottlenecks(intent),
       uncertainty_reason:
         intent.attitude === null ? "人工修改为未知，等待补充证据" : null,
     }),
@@ -530,10 +533,7 @@ export const updateIntentReviewDraft = async (
       suggested_adoption_stage: intent.adoptionStage,
       support_reason: intent.supportReason,
       highlight_spec: intent.highlightSpec?.trim() || null,
-      bottlenecks:
-        intent.blocker && intent.blocker !== "暂无明确卡点"
-          ? [intent.blocker]
-          : [],
+      bottlenecks: intentBottlenecks(intent),
       uncertainty_reason:
         intent.attitude === null ? "人工修改为未知，等待补充证据" : null,
       ...(selection
@@ -562,24 +562,29 @@ export const confirmSpeakerIdentity = async (
     role: string;
     organization: string;
     functionName: string;
+    functionId?: string;
   },
-) =>
-  request(`/speakers/${speakerId}/confirm`, {
+) => {
+  const functionId = identity.functionId ?? resolveDictionaryId(
+    (await loadBootstrapDataset()).dictionaries.functions, identity.functionName,
+  );
+  return request(`/speakers/${speakerId}/confirm`, {
     method: "PATCH",
     body: JSON.stringify({
       version,
       display_name: identity.alias,
       role: identity.role,
       organization: identity.organization,
-      function_id:
-        functionIdByName[identity.functionName] ?? identity.functionName,
+      function_id: functionId,
       identity_granularity: "完整",
       actor: "本地产品规划负责人",
     }),
   });
+};
 
 export const createMeetingPackage = async (
   payload: {
+    projectId?: string;
     title: string;
     customer: string;
     date: string;
@@ -590,15 +595,24 @@ export const createMeetingPackage = async (
     attendeeFunction?: string;
   },
   clientRequestId?: string,
-): Promise<{ id: string }> =>
-  request<{ id: string }>("/meeting-packages", {
+): Promise<{ id: string }> => {
+  // Earlier callers supply display names; resolve those from the same server data as the form.
+  const legacy = payload.projectId ? undefined : await loadBootstrapDataset();
+  const projects = legacy?.packageProjects ?? [];
+  const projectId = payload.projectId ?? (projects.length === 1 ? projects[0].id : undefined);
+  if (!projectId) throw new Error("请选择所属项目");
+  const customerId = legacy ? resolveDictionaryId(legacy.dictionaries.customers, payload.customer) : payload.customer;
+  const functionId = legacy && payload.attendeeFunction
+    ? resolveDictionaryId(legacy.dictionaries.functions, payload.attendeeFunction)
+    : payload.attendeeFunction;
+  return request<{ id: string }>("/meeting-packages", {
     method: "POST",
     body: JSON.stringify({
       // 幂等键：超时后用户重试同一逻辑提交时复用同一个键，服务端
       // 返回已创建的资料包而不是重复建包。
       client_request_id: clientRequestId ?? null,
-      project_id: "project-mnt",
-      customer_id: customerIdByName[payload.customer] ?? payload.customer,
+      project_id: projectId,
+      customer_id: customerId,
       title: payload.title,
       meeting_date: payload.date,
       data_scope: payload.dataClass,
@@ -608,15 +622,13 @@ export const createMeetingPackage = async (
               display_name: payload.attendeeName,
               role: payload.attendeeRole || null,
               organization: payload.attendeeOrganization || null,
-              function_id: payload.attendeeFunction
-                ? (functionIdByName[payload.attendeeFunction] ??
-                  payload.attendeeFunction)
-                : null,
+              function_id: functionId ?? null,
             },
           ]
         : [],
     }),
   });
+};
 
 export const materialTypeForFile = (fileName: string): string => {
   const lowerName = fileName.toLowerCase();
@@ -627,41 +639,66 @@ export const materialTypeForFile = (fileName: string): string => {
   return "转写稿";
 };
 
+function uploadResponse(status: number, text: string) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    if (status >= 200 && status < 300) throw new WriteOutcomeUnknownError("上传响应无法解析", status);
+  }
+  if (status >= 200 && status < 300) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      throw new WriteOutcomeUnknownError("服务端未返回有效的上传回执", status);
+    }
+    return body;
+  }
+  notifyUnauthorized(status);
+  const detail = body?.detail;
+  const reason = Array.isArray(detail)
+    ? detail.map((entry) => typeof entry === "string" ? entry : entry?.msg).filter(Boolean).join("，")
+    : typeof detail === "string" ? detail : `文件上传失败（API ${status}）`;
+  if (!status || status >= 500) throw new WriteOutcomeUnknownError(reason, status);
+  throw new ApiClientError(reason, status);
+}
+
 export const uploadMeetingMaterial = async (
   meetingId: string,
   file: File,
+  onProgress?: (percent: number) => void,
 ) => {
   const formData = new FormData();
   formData.append("file", file);
   formData.append("material_type", materialTypeForFile(file.name));
-
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 120_000);
-  try {
-    const response = await fetch(
-      `${API_BASE}/meeting-packages/${meetingId}/files`,
-      {
-        method: "POST",
-        body: formData,
-        cache: "no-store",
-        credentials: "omit",
-        headers: bearerHeaders(),
-        signal: controller.signal,
-      },
-    );
-    if (!response.ok) {
-      notifyUnauthorized(response.status);
-      const errorBody = (await response.json().catch(() => null)) as
-        | { detail?: string }
-        | null;
-      throw new Error(
-        errorBody?.detail ?? `文件上传失败（API ${response.status}）`,
-      );
-    }
-    return response.json();
-  } finally {
-    window.clearTimeout(timer);
+  const url = `${API_BASE}/meeting-packages/${meetingId}/files`;
+  // XMLHttpRequest supplies actual upload events. Same-origin XHR always sends
+  // cookies, so keep credential-free fetch for a same-origin reverse proxy.
+  if (typeof XMLHttpRequest === "undefined" || new URL(url, window.location.href).origin === window.location.origin) {
+    const response = await fetch(url, {
+      method: "POST", body: formData, cache: "no-store", credentials: "omit", headers: bearerHeaders(),
+    }).catch(() => { throw new WriteOutcomeUnknownError("上传连接中断"); });
+    const receipt = await response.text().catch(() => { throw new WriteOutcomeUnknownError("上传回执读取中断"); });
+    const body = uploadResponse(response.status, receipt);
+    onProgress?.(100);
+    return body;
   }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.withCredentials = false;
+    for (const [name, value] of Object.entries(bearerHeaders())) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress?.(Math.floor(100 * event.loaded / event.total));
+      }
+    };
+    xhr.upload.onload = () => onProgress?.(100);
+    xhr.onerror = xhr.onabort = () => reject(new WriteOutcomeUnknownError("上传连接中断"));
+    xhr.onload = () => {
+      try { resolve(uploadResponse(xhr.status, xhr.responseText)); }
+      catch (error) { reject(error); }
+    };
+    xhr.send(formData);
+  });
 };
 
 export interface AnalyzeMeetingResult {
@@ -927,8 +964,8 @@ interface TaxonomyImportPreviewApi
   preview_token?: string;
 }
 
-export const loadPlatformTaxonomy = async (): Promise<PlatformTaxonomy> =>
-  request<PlatformTaxonomy>("/platform-taxonomy", undefined, 10_000);
+export const loadPlatformTaxonomy = async (timeoutMs = 10_000): Promise<PlatformTaxonomy> =>
+  request<PlatformTaxonomy>("/platform-taxonomy", undefined, timeoutMs);
 
 export const preflightTaxonomyExcel = async (
   file: File,

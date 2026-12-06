@@ -4,6 +4,7 @@ import csv
 import io
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
@@ -70,7 +71,7 @@ def harden_data_directory(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
-    """Restrict a Windows data tree to its owner and trusted system accounts.
+    """Restrict the local data tree before opening sensitive files.
 
     Browser roles cannot protect SQLite files and uploaded meeting materials
     from another operating-system user.  On Windows, remove inherited ACLs and
@@ -80,6 +81,18 @@ def harden_data_directory(
     """
 
     if not _is_windows():
+        # A private directory also protects newly created SQLite sidecars and
+        # uploads regardless of the process umask. Do not walk symlinked files.
+        try:
+            path = Path(data_dir)
+            if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid():
+                raise DataDirectorySecurityError("数据目录必须是当前用户拥有的本地目录。")
+            if sys.platform == "darwin":
+                # macOS ACL entries can grant traversal in addition to POSIX mode bits.
+                runner(["/bin/chmod", "-N", str(path)], capture_output=True, check=True, timeout=10)
+            path.chmod(0o700)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DataDirectorySecurityError("无法将本地数据目录设为仅当前用户可访问。") from exc
         return
     if os.getenv("INTENT_BAO_SKIP_WINDOWS_ACL_HARDENING") == "1":
         return

@@ -104,6 +104,7 @@ def test_health_bootstrap_and_master_data(client: TestClient) -> None:
     assert body["project"]["data_scope"] == "模拟数据"
     assert body["dashboard"]["metrics"]["meeting_packages"] >= 4
     assert body["meeting_packages"]["total"] >= 4
+    assert any(project["id"] == "project-mnt" for project in body["packageProjects"])
     assert {"meetings", "speakers", "intents", "evidence", "history", "dictionaries"} <= set(body)
     assert body["meetings"]
     assert body["speakers"]

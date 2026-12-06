@@ -57,9 +57,9 @@ function CascadeField({
         id={id}
         aria-label={label}
         value={value}
-        placeholder={placeholder}
+        placeholder={!disabled && options.length === 0 ? `暂无可选${label}` : placeholder}
         options={options}
-        disabled={disabled}
+        disabled={disabled || options.length === 0}
         allowClear={Boolean(onClear)}
         onChange={onChange}
         onClear={onClear}
@@ -95,8 +95,8 @@ export function PlatformCascadeSelect({
 }: PlatformCascadeSelectProps) {
   const reactId = useId();
   const model = useMemo(
-    () => getPlatformCascadeModel(taxonomy, value),
-    [taxonomy, value],
+    () => getPlatformCascadeModel(taxonomy, value, { allowNewContent: Boolean(onRequestNewContent) }),
+    [taxonomy, value, onRequestNewContent],
   );
   const selection = model.selection;
 

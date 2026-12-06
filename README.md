@@ -191,6 +191,8 @@ macOS 上启动用 `scripts/start-local.sh`（或双击 **启动意向宝.comman
 `--backend-port`、`--frontend-port`、`--asr-port`。macOS 的 ASR 运行时来自 Homebrew 的
 `llama-server`（`brew install llama.cpp`），模型 GGUF 文件与 Windows 通用，放在相同位置即可。
 
+前端端口会随启动器传给后端。默认端口和启动器当前记录的前端端口均支持同机的 `localhost`、`127.0.0.1` 来源。macOS 补启单个服务会保留其他服务的运行记录。停止脚本先核对进程的启动时间、项目和端口参数，再等待最多 10 秒正常退出。
+
 ### 5.5 首次登录与模型配置
 
 代码仓库不包含默认密码。首次启动后，凭据生成在：
@@ -224,11 +226,11 @@ ASR 是独立配置：本项目启动脚本固定使用 `http://127.0.0.1:8099`�
 
 1. 模型设置中确认意向模型与 ASR 均显示"已连接"；
 2. 新建会议资料包：选项目/客户，填会议标题、日期、数据级别，可先添加参会人；
-3. 上传材料：录音/录屏/PDF/人工纪要可一次上传多个；
-4. 点击"开始分析"：任务进入后台，资料包页实时显示 8 阶段进度，可随时取消；
-5. 分析完成后先到"说话人校验台"，把 Speaker A/B/C 标注为姓名/角色/组织/职能；
+3. 录音、录屏、PDF 和人工纪要可一次选择多个。默认本地部署显示每份材料的上传百分比，传输结束后等待服务端确认；
+4. 点击“开始分析”后可在资料包页查看八个阶段，也可切换到其他页面。任务完成时会收到提示；
+5. 分析完成后先到“说话人校验台”，把 Speaker A/B/C 标注为姓名、角色、组织和职能。后台刷新时保留当前页面已编辑的字段，勾选核对后提交；
 6. 再到"意向确认台"逐条核对 AI 草稿的原文引用、技术、职能、五档态度、采用阶段，填写复核理由后确认。低置信度或历史冲突需逐条复核；批量确认仍受限制，身份、证据和版本校验继续生效；
-7. 在客户/技术视角看板查看正式意向，资料包详情页可导出 CSV/Excel/Markdown。
+7. 在客户或技术视角看板查看正式意向，点击证据可看到人工确认的态度，包括“未知”。从历史页打开证据时，抽屉显示所选版本当时的结论。资料包详情页可导出 CSV/Excel/Markdown。
 
 演示素材在 `samples/`：`three_speakers.wav`（三说话人录音）、`test_audio_tangpoems.mp3`（单人朗读）、`test_screen_recording.mp4`（含语音的演示录屏）、`test_real_chinese_doc.pdf`（中文样例 PDF）。
 
@@ -288,7 +290,7 @@ pnpm run typecheck
 
 `tsconfig.json` 与 `tsconfig.cloudflare.json` 分离浏览器/Workers 全局类型；Cloudflare 检查覆盖 `worker/`、`db/`、`examples/d1/`。
 `worker/worker-configuration.d.ts` 由现有 Wrangler 生成。改变 `wrangler.types.jsonc` 后，运行 `pnpm run types:cloudflare` 再检查；该配置仅用于类型生成，不用于部署。
-隔离测试时，请将 `INTENT_BAO_DATA_DIR` 指向专用测试目录，并清除测试进程继承的 `INTENT_BAO_DATABASE_URL`，让各测试按自己的 `data_dir` 建库；固定全局数据库地址会干扰密码重置等隔离测试。并行 pytest 应指定不同的 `--basetemp`，不要使用业务数据库。
+后端 pytest 自动用进程专属的临时数据目录覆盖继承的 `INTENT_BAO_DATA_DIR`，并清除继承的 `INTENT_BAO_DATABASE_URL`。同时运行多个 pytest 进程时，请为每个进程指定独立的 `--basetemp`。
 
 ## 九、常见问题
 

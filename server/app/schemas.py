@@ -12,6 +12,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 
 DataScope = Literal["模拟数据", "授权脱敏数据", "企业真实敏感数据"]
@@ -56,11 +57,18 @@ class MeetingPackageCreate(StrictRequestModel):
 
 class MeetingPackageUpdate(StrictRequestModel):
     version: int = Field(ge=1)
-    title: str | None = Field(default=None, min_length=1, max_length=300)
-    meeting_date: date | None = None
+    title: str | SkipJsonSchema[None] = Field(default=None, min_length=1, max_length=300)
+    meeting_date: date | SkipJsonSchema[None] = None
     notes: str | None = Field(default=None, max_length=4000)
     pdf_exception_reason: str | None = Field(default=None, max_length=1000)
     retention_days: int | None = Field(default=None, ge=1, le=3650)
+
+    @field_validator("title", "meeting_date", mode="before")
+    @classmethod
+    def reject_null_required_field(cls, value):
+        if value is None:
+            raise ValueError("标题和会议日期可省略，提供时须有值")
+        return value
 
 
 class AnalyzeRequest(StrictRequestModel):
@@ -178,7 +186,7 @@ class IntentConfirmRequest(StrictRequestModel):
 
 class ObservationUpdateRequest(StrictRequestModel):
     version: int = Field(ge=1)
-    status: Literal["AI草稿", "待确认", "退回补充"] | None = None
+    status: Literal["AI草稿", "待确认", "退回补充"] | SkipJsonSchema[None] = None
     function_id: str | None = None
     suggested_attitude: int | None = None
     suggested_adoption_stage: AdoptionStage | None = None
@@ -187,6 +195,13 @@ class ObservationUpdateRequest(StrictRequestModel):
     bottlenecks: list[str] = Field(default_factory=list)
     uncertainty_reason: str | None = None
     highlight_spec: str | None = Field(default=None, max_length=500)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def reject_null_status(cls, value):
+        if value is None:
+            raise ValueError("意向状态可省略，提供时须有值")
+        return value
 
     @field_validator("suggested_attitude")
     @classmethod

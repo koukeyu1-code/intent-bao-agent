@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 from pathlib import Path
 
@@ -8,16 +10,41 @@ import pytest
 from app import filesystem_security as security
 
 
-def test_non_windows_is_a_noop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    called = False
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_posix_directory_is_owner_only_and_does_not_change_link_targets(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    root.mkdir(mode=0o755)
+    root.chmod(0o755)
+    outside = tmp_path / "unrelated"
+    outside.write_text("outside")
+    outside.chmod(0o644)
+    (root / "link").symlink_to(outside)
+    security.harden_data_directory(root)
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o644
 
-    def runner(*_args, **_kwargs):
-        nonlocal called
-        called = True
 
-    monkeypatch.setattr(security, "_is_windows", lambda: False)
-    security.harden_data_directory(tmp_path, runner=runner)
-    assert called is False
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlinks")
+def test_settings_rejects_linked_data_root_without_touching_its_target(tmp_path, monkeypatch):
+    from app.config import Settings
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    link = tmp_path / "data-link"
+    link.symlink_to(shared, target_is_directory=True)
+    monkeypatch.setenv("INTENT_BAO_DATA_DIR", str(link))
+    with pytest.raises(security.DataDirectorySecurityError, match="符号链接"):
+        Settings.load()
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    assert list(shared.iterdir()) == []
+    # A real data leaf beneath a system/container path alias is valid.
+    private = shared / "app-data"
+    private.mkdir()
+    settings = Settings.load(data_dir=link / "app-data")
+    assert settings.data_dir == private.resolve()
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
 
 
 def test_windows_acl_is_restricted_to_owner_and_system_accounts(

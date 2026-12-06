@@ -79,8 +79,15 @@ export interface PlatformMatchOptions {
 
 const DEFAULT_STATUS: PlatformTaxonomyStatus = "active";
 
-function isActive(status?: PlatformTaxonomyStatus) {
+export function isActivePlatformStatus(status?: PlatformTaxonomyStatus) {
   return (status ?? DEFAULT_STATUS) === "active";
+}
+
+export function defaultTechnologyId(taxonomy: PlatformTaxonomy) {
+  const active = taxonomy.technologies.filter((item) => isActivePlatformStatus(item.status));
+  const preferred = active.find((item) =>
+    item.code === "MINI_LED_BACKLIGHT" || /^mini\s*led(背光)?$/i.test(item.name.trim()));
+  return (preferred ?? active[0])?.id;
 }
 
 function compareTaxonomyItems(
@@ -93,10 +100,10 @@ function compareTaxonomyItems(
   return orderDifference || left.name.localeCompare(right.name, "zh-CN");
 }
 
-function activeValues(level?: PlatformTaxonomyLevel) {
+export function activePlatformValues(level?: PlatformTaxonomyLevel) {
   return (level?.values ?? [])
-    .filter((value) => isActive(value.status))
-    .toSorted(compareTaxonomyItems);
+    .filter((value) => isActivePlatformStatus(value.status))
+    .sort(compareTaxonomyItems);
 }
 
 export function getPlatformLevel(
@@ -106,23 +113,23 @@ export function getPlatformLevel(
   return technology?.levels.find((item) => item.level === level);
 }
 
-/**
- * Returns persisted leaves when supplied by the API. During a preview, where
- * leaves may not have been materialized yet, it deterministically derives the
- * Cartesian product of active level-2 and level-3 values.
- */
+/** Only legacy menus that omit leaves derive combinations from their values. */
 export function getActivePlatformLeaves(
   technology: TechnologyPlatformTaxonomy | undefined,
 ): PlatformTaxonomyLeaf[] {
-  if (!technology) return [];
+  if (!technology || !isActivePlatformStatus(technology.status)) return [];
 
-  const persistedLeaves = (technology.leaves ?? []).filter((leaf) =>
-    isActive(leaf.status),
-  );
-  if (persistedLeaves.length > 0) return persistedLeaves;
-
-  const level2Values = activeValues(getPlatformLevel(technology, 2));
-  const level3Values = activeValues(getPlatformLevel(technology, 3));
+  const level2Values = activePlatformValues(getPlatformLevel(technology, 2));
+  const level3Values = activePlatformValues(getPlatformLevel(technology, 3));
+  if (technology.leaves !== undefined) {
+    const level2Ids = new Set(level2Values.map((value) => value.id));
+    const level3Ids = new Set(level3Values.map((value) => value.id));
+    return (technology.leaves ?? []).filter((leaf) =>
+      isActivePlatformStatus(leaf.status) &&
+      level2Ids.has(leaf.level2ValueId) &&
+      level3Ids.has(leaf.level3ValueId),
+    );
+  }
   return level2Values.flatMap((level2Value) =>
     level3Values.map((level3Value) => ({
       id: `${technology.id}:${level2Value.id}:${level3Value.id}`,
@@ -134,89 +141,68 @@ export function getActivePlatformLeaves(
   );
 }
 
-export function normalizePlatformSelection(
-  taxonomy: PlatformTaxonomy,
-  selection: PlatformCascadeSelection,
-): PlatformCascadeSelection {
-  const technology = taxonomy.technologies.find(
-    (item) => item.id === selection.technologyId && isActive(item.status),
-  );
-  if (!technology) return {};
-
-  const level2 = getPlatformLevel(technology, 2);
-  const level2Value = activeValues(level2).find(
-    (item) => item.id === selection.level2ValueId,
-  );
-  if (!level2Value) return { technologyId: technology.id };
-
-  const level3 = getPlatformLevel(technology, 3);
-  const candidateLeaves = getActivePlatformLeaves(technology).filter(
-    (leaf) => leaf.level2ValueId === level2Value.id,
-  );
-  const allowedLevel3Ids = new Set(
-    candidateLeaves.map((leaf) => leaf.level3ValueId),
-  );
-  const level3Value = activeValues(level3).find(
-    (item) =>
-      item.id === selection.level3ValueId && allowedLevel3Ids.has(item.id),
-  );
-  if (!level3Value) {
-    return {
-      technologyId: technology.id,
-      level2ValueId: level2Value.id,
-    };
-  }
-
-  return {
-    technologyId: technology.id,
-    level2ValueId: level2Value.id,
-    level3ValueId: level3Value.id,
-  };
-}
+const toOption = (item: { id: string; name: string }) =>
+  ({ value: item.id, label: item.name });
 
 export function getPlatformCascadeModel(
   taxonomy: PlatformTaxonomy,
   requestedSelection: PlatformCascadeSelection,
+  { allowNewContent = false } = {},
 ): PlatformCascadeModel {
-  const selection = normalizePlatformSelection(taxonomy, requestedSelection);
-  const technology = taxonomy.technologies.find(
-    (item) => item.id === selection.technologyId,
+  const technologies = taxonomy.technologies.filter((item) =>
+    isActivePlatformStatus(item.status),
+  );
+  const technology = technologies.find(
+    (item) => item.id === requestedSelection.technologyId,
   );
   const level2 = getPlatformLevel(technology, 2);
   const level3 = getPlatformLevel(technology, 3);
   const leaves = getActivePlatformLeaves(technology);
-  const matchingLeaves = leaves.filter(
-    (leaf) =>
-      (!selection.level2ValueId ||
-        leaf.level2ValueId === selection.level2ValueId) &&
-      (!selection.level3ValueId ||
-        leaf.level3ValueId === selection.level3ValueId),
-  );
-  const allowedLevel3Ids = new Set(
-    matchingLeaves.map((leaf) => leaf.level3ValueId),
-  );
+
+  const level2Ids = new Set(leaves.map((leaf) => leaf.level2ValueId));
+  // An active value with no current leaf can still parent a new level-3 proposal.
+  const level2Options = activePlatformValues(level2)
+    .filter((item) => allowNewContent || level2Ids.has(item.id))
+    .map(toOption);
+  const level2Id = level2Options.find(
+    (item) => item.value === requestedSelection.level2ValueId,
+  )?.value;
+  const branchLeaves = level2Id
+    ? leaves.filter((leaf) => leaf.level2ValueId === level2Id)
+    : leaves;
+  const level3Ids = new Set(branchLeaves.map((leaf) => leaf.level3ValueId));
+  const level3Options = level2Id
+    ? activePlatformValues(level3).filter((item) => level3Ids.has(item.id)).map(toOption)
+    : [];
+  const level3Id = level3Options.find(
+    (item) => item.value === requestedSelection.level3ValueId,
+  )?.value;
+  const matchingLeaves = level3Id
+    ? branchLeaves.filter((leaf) => leaf.level3ValueId === level3Id)
+    : branchLeaves;
 
   return {
-    selection,
+    selection: {
+      ...(technology && { technologyId: technology.id }),
+      ...(level2Id && { level2ValueId: level2Id }),
+      ...(level3Id && { level3ValueId: level3Id }),
+    },
     technology,
     level2,
     level3,
-    technologyOptions: taxonomy.technologies
-      .filter((item) => isActive(item.status))
-      .map((item) => ({ value: item.id, label: item.name })),
-    level2Options: activeValues(level2).map((item) => ({
-      value: item.id,
-      label: item.name,
-    })),
-    level3Options: selection.level2ValueId
-      ? activeValues(level3)
-          .filter((item) => allowedLevel3Ids.has(item.id))
-          .map((item) => ({ value: item.id, label: item.name }))
-      : [],
+    technologyOptions: technologies.map(toOption),
+    level2Options,
+    level3Options,
     matchingLeaves,
-    isExactLeaf:
-      Boolean(selection.level3ValueId) && matchingLeaves.length === 1,
+    isExactLeaf: Boolean(level3Id) && matchingLeaves.length === 1,
   };
+}
+
+export function normalizePlatformSelection(
+  taxonomy: PlatformTaxonomy,
+  selection: PlatformCascadeSelection,
+): PlatformCascadeSelection {
+  return getPlatformCascadeModel(taxonomy, selection).selection;
 }
 
 export function matchesPlatformSelection(

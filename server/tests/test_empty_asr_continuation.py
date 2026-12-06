@@ -187,6 +187,58 @@ def test_intent_output_limit_splits_single_material_text(pipeline, monkeypatch):
     assert len(seen_lengths) >= 3  # 整批失败 + 至少两片成功
 
 
+def test_dense_minutes_keep_repeated_quotes_at_their_own_lines(pipeline):
+    quote = "客户要求样机验证"
+    line = quote + "。" + "甲" * 100 + "。"
+    minutes = "\n" + line + "\n" + line
+    material = pipeline.add_file("minutes.txt", "人工纪要")
+    (pipeline.settings.data_dir / material.relative_path).write_text(minutes, encoding="utf-8")
+    technology = m.Technology(code="dense", name="样机")
+    pipeline.session.add(technology)
+    pipeline.session.commit()
+    calls = []
+
+    class DenseIntent(FakeIntent):
+        def analyze(self, context, output_budget=None):
+            item, = context.material_summaries
+            content = item["content"]
+            start = item.get("content_offset", 0)
+            end = item.get("content_end", len(minutes))
+            assert content == minutes[start:end]
+            assert (start, end) not in calls
+            calls.append((start, end))
+            if len(content) > 150:
+                raise ModelAdapterError("达到输出上限", category="output_limit")
+            return {"observations": [{"technology_id": technology.id, "quote": quote,
+                                      "attitude_level": 3, "confidence": 0.9}],
+                    "usage": {"output_tokens": 80}}
+
+    run = pipeline.execute(DenseIntent())
+    assert run.status == "已完成"
+    assert run.result_summary["usage"] == {"output_tokens": 160}
+    assert len(calls) == 3
+    assert calls[1][0] == 0 and calls[1][1] == calls[2][0] and calls[2][1] == len(minutes)
+    evidence = pipeline.session.scalars(select(m.EvidenceFragment)).all()
+    assert {row.locator for row in evidence} == {"minutes.txt · 第2行", "minutes.txt · 第3行"}
+
+
+def test_unsplittable_minutes_propagate_model_error_without_repeating_a_request(pipeline):
+    material = pipeline.add_file("limit.txt", "人工纪要")
+    (pipeline.settings.data_dir / material.relative_path).write_text("甲" * 219 + "。", encoding="utf-8")
+    lengths = []
+
+    class OutputLimit(FakeIntent):
+        def analyze(self, context, output_budget=None):
+            length = len(context.material_summaries[0]["content"])
+            assert not lengths or 0 < length < lengths[-1]
+            lengths.append(length)
+            raise ModelAdapterError("达到输出上限", category="output_limit")
+
+    with pytest.raises(services.DomainError, match="达到输出上限"):
+        pipeline.execute(OutputLimit())
+    assert lengths[0] == 220 and lengths[-1] == 1
+
+
 def test_completed_retry_reuses_success_and_retries_empty_interval(pipeline, monkeypatch):
     material = pipeline.add_file("retry-empty.wav")
     _install_diarization(monkeypatch)

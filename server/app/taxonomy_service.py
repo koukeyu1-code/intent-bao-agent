@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from . import models as m
 from .taxonomy_excel import (
+    combined_display_spec,
     normalize_menu_value,
     normalize_taxonomy_key,
     normalize_taxonomy_text,
@@ -197,7 +198,8 @@ def _variant_path(
 
 
 def materialize_active_variants(
-    session: Session, technology_id: str, *, actor: str
+    session: Session, technology_id: str, *, actor: str,
+    activated_value_ids: set[str] | None = None,
 ) -> list[m.PlatformVariant]:
     """Create missing leaves for the active level-2 x level-3 Cartesian product.
 
@@ -230,7 +232,14 @@ def materialize_active_variants(
         definitions[3].taxonomy_revision,
     )
     for level2 in level2_values:
+        combined = (combined_display_spec(level2.value)
+                    if definitions[2].name == "尺寸&分辨率" and definitions[3].name == "刷新率"
+                    else None)
         for level3 in level3_values:
+            if activated_value_ids is not None and not (
+                level2.id in activated_value_ids or level3.id in activated_value_ids
+            ):
+                continue
             key = (level2.id, level3.id)
             variant = existing.get(key)
             if variant is None:
@@ -238,13 +247,13 @@ def materialize_active_variants(
                 platform = m.GenericPlatform(
                     code=_platform_code(technology_id, level2.id, level3.id),
                     name=display_name,
-                    size_inch=(
+                    size_inch=combined[0] if combined else (
                         float(level2.value)
                         if definitions[2].name in {"尺寸", "屏幕尺寸"}
                         and _is_number(level2.value)
                         else None
                     ),
-                    resolution=(
+                    resolution=combined[1] if combined else (
                         level3.value
                         if definitions[3].name in {"分辨率", "清晰度"}
                         else None
@@ -282,6 +291,43 @@ def _is_number(value: str) -> bool:
     except (TypeError, ValueError):
         return False
     return True
+
+
+def _fill_missing_combined_specs(session: Session, technology_ids: list[str]) -> bool:
+    if not technology_ids:
+        return False
+    # Restrict repair to the combined size/resolution × refresh-rate taxonomy.
+    # A custom dictionary may use the same visible text for a different purpose.
+    def values_for(name: str, level: int):
+        return select(m.PlatformMenuValue.id).join(m.PlatformMenuDefinition).where(
+            m.PlatformMenuDefinition.name == name,
+            m.PlatformMenuDefinition.level == level,
+            m.PlatformMenuDefinition.technology_id == m.PlatformVariant.technology_id,
+        ).correlate(m.PlatformVariant)
+
+    rows = session.execute(
+        select(m.GenericPlatform, m.PlatformMenuValue.value)
+        .select_from(m.PlatformVariant)
+        .join(m.GenericPlatform, m.GenericPlatform.id == m.PlatformVariant.generic_platform_id)
+        .join(m.PlatformMenuValue, m.PlatformMenuValue.id == m.PlatformVariant.level2_value_id)
+        .where(
+            m.PlatformVariant.technology_id.in_(technology_ids),
+            m.PlatformVariant.mapping_status == "mapped",
+            m.PlatformVariant.level2_value_id.in_(values_for("尺寸&分辨率", 2)),
+            m.PlatformVariant.level3_value_id.in_(values_for("刷新率", 3)),
+            (m.GenericPlatform.size_inch.is_(None) | m.GenericPlatform.resolution.is_(None)),
+        )
+    )
+    changed = False
+    for platform, value in rows:
+        spec = combined_display_spec(value)
+        if spec:
+            if platform.size_inch is None:
+                platform.size_inch = spec[0]
+            if platform.resolution is None:
+                platform.resolution = spec[1]
+            changed = True
+    return changed
 
 
 def import_diff(session: Session, payload: dict[str, Any]) -> dict[str, Any]:
@@ -435,6 +481,8 @@ def commit_import(
             )
         )
         if previous is not None:
+            if _fill_missing_combined_specs(session, (previous.result or {}).get("technologyIds") or []):
+                session.commit()
             return {
                 **dict(previous.result or {}),
                 "batchId": previous.id,
@@ -548,6 +596,7 @@ def commit_import(
 
             materialize_active_variants(session, technology.id, actor=actor)
 
+        _fill_missing_combined_specs(session, imported_technology_ids)
         result = {
             "mode": "safe_merge",
             "idempotent": False,
@@ -633,10 +682,12 @@ def catalogue(
         leaves: list[dict[str, Any]] = []
         for variant in session.scalars(
             select(m.PlatformVariant)
+            .join(m.GenericPlatform)
             .where(
                 m.PlatformVariant.technology_id == technology.id,
                 m.PlatformVariant.active.is_(True),
                 m.PlatformVariant.mapping_status == "mapped",
+                m.GenericPlatform.active.is_(True),
             )
             .order_by(m.PlatformVariant.display_name)
         ).all():
@@ -691,6 +742,57 @@ def catalogue(
     return {"technologies": items, "legacyPlatforms": legacy}
 
 
+def begin_platform_review_write(session: Session) -> None:
+    """Serialize SQLite dictionary checks with the write they authorize."""
+    connection = session.connection()
+    if (connection.dialect.name == "sqlite"
+            and not connection.connection.driver_connection.in_transaction):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    session.flush()
+
+
+def _selection_definitions(
+    session: Session, technology_id: str,
+) -> dict[int, m.PlatformMenuDefinition]:
+    if not session.scalar(select(m.Technology.active).where(m.Technology.id == technology_id)):
+        raise TaxonomyServiceError("TECHNOLOGY_UNAVAILABLE", "所选技术已停用或不存在")
+    definitions = _definitions_for_technology(session, technology_id)
+    if 2 not in definitions or 3 not in definitions:
+        raise TaxonomyServiceError(
+            "MENU_DEFINITION_NOT_FOUND", "当前技术尚未由管理员配置完整的二、三级菜单",
+        )
+    return definitions
+
+
+def _require_selectable_variant(session: Session, variant: m.PlatformVariant) -> None:
+    if not (
+        variant.active and variant.mapping_status == "mapped"
+        and session.scalar(select(m.GenericPlatform.active).where(
+            m.GenericPlatform.id == variant.generic_platform_id
+        ))
+    ):
+        raise TaxonomyServiceError("PLATFORM_UNAVAILABLE", "所选平台组合已停用或尚未发布，请重新选择")
+
+
+def _selection_variant(
+    session: Session, technology_id: str, level2: m.PlatformMenuValue, level3: m.PlatformMenuValue,
+) -> m.PlatformVariant | None:
+    if any(item.status not in {"active", "pending"} for item in (level2, level3)):
+        raise TaxonomyServiceError("MENU_VALUE_UNAVAILABLE", "所选菜单内容已停用，请重新选择")
+    variant = None
+    if level2.id and level3.id:
+        variant = session.scalar(select(m.PlatformVariant).where(
+            m.PlatformVariant.technology_id == technology_id,
+            m.PlatformVariant.level2_value_id == level2.id,
+            m.PlatformVariant.level3_value_id == level3.id,
+        ).execution_options(populate_existing=True))
+    if variant is not None:
+        _require_selectable_variant(session, variant)
+    elif level2.status == level3.status == "active":
+        raise TaxonomyServiceError("PLATFORM_UNAVAILABLE", "所选平台组合尚未发布，请重新选择")
+    return variant
+
+
 def _definition_value(
     session: Session,
     definition: m.PlatformMenuDefinition,
@@ -698,16 +800,19 @@ def _definition_value(
     *,
     actor: str,
     value_is_id: bool = False,
+    allow_pending_id: bool = False,
 ) -> m.PlatformMenuValue:
     value_or_id = _require_text(
         raw_value, code="EMPTY_MENU_VALUE", label=f"{definition.level}级菜单内容"
     )
-    by_id = session.get(m.PlatformMenuValue, value_or_id)
+    by_id = session.get(m.PlatformMenuValue, value_or_id, populate_existing=True)
     if by_id is not None:
         if by_id.definition_id != definition.id:
             raise TaxonomyServiceError(
                 "VALUE_DEFINITION_MISMATCH", "菜单内容与当前菜单名称不匹配"
             )
+        if by_id.status == "pending" and not allow_pending_id:
+            raise TaxonomyServiceError("MENU_VALUE_UNAVAILABLE", "所选菜单内容尚未启用，请重新选择")
         return by_id
     if value_is_id:
         raise TaxonomyServiceError(
@@ -720,7 +825,7 @@ def _definition_value(
         select(m.PlatformMenuValue).where(
             m.PlatformMenuValue.definition_id == definition.id,
             m.PlatformMenuValue.normalized_value == key,
-        )
+        ).execution_options(populate_existing=True)
     )
     if existing is not None:
         return existing
@@ -729,7 +834,7 @@ def _definition_value(
             m.PlatformMenuValue.definition_id == definition.id
         )
     ) or 0
-    item = m.PlatformMenuValue(
+    return m.PlatformMenuValue(
         definition_id=definition.id,
         value=display_value,
         normalized_value=key,
@@ -739,9 +844,6 @@ def _definition_value(
         created_by=actor,
         taxonomy_revision=definition.taxonomy_revision,
     )
-    session.add(item)
-    session.flush()
-    return item
 
 
 def propose_observation_platform(
@@ -763,15 +865,11 @@ def propose_observation_platform(
     """
 
     actor = _require_text(actor, code="EMPTY_ACTOR", label="操作人")
+    begin_platform_review_write(session)
     observation = session.get(m.RawIntentObservation, observation_id)
     if observation is None:
         raise TaxonomyServiceError("OBSERVATION_NOT_FOUND", "意向观察不存在")
-    definitions = _definitions_for_technology(session, technology_id)
-    if 2 not in definitions or 3 not in definitions:
-        raise TaxonomyServiceError(
-            "MENU_DEFINITION_NOT_FOUND",
-            "当前技术尚未由管理员配置完整的二、三级菜单",
-        )
+    definitions = _selection_definitions(session, technology_id)
     level2 = _definition_value(
         session,
         definitions[2],
@@ -786,6 +884,10 @@ def propose_observation_platform(
         actor=actor,
         value_is_id=level3_value_is_id,
     )
+    _selection_variant(session, technology_id, level2, level3)
+    # A rejected second value or pair must not leave the first proposal behind.
+    session.add_all([level2, level3])
+    session.flush()
     draft = session.scalar(
         select(m.ObservationPlatformDraft).where(
             m.ObservationPlatformDraft.observation_id == observation_id
@@ -830,6 +932,7 @@ def capture_path_snapshot(
 ) -> m.IntentPlatformPathSnapshot:
     """Append an immutable path snapshot for a confirmed intent target."""
 
+    begin_platform_review_write(session)
     existing_versions = list(
         session.scalars(
             select(m.IntentPlatformPathSnapshot)
@@ -851,28 +954,32 @@ def capture_path_snapshot(
     variant = session.scalar(
         select(m.PlatformVariant).where(
             m.PlatformVariant.generic_platform_id == generic_platform_id,
-            m.PlatformVariant.technology_id == technology_id,
-            m.PlatformVariant.mapping_status == "mapped",
-        )
+        ).execution_options(populate_existing=True)
     )
     if variant is None:
-        platform = session.get(m.GenericPlatform, generic_platform_id)
-        technology = session.get(m.Technology, technology_id)
+        platform = session.get(m.GenericPlatform, generic_platform_id, populate_existing=True)
+        technology = session.get(m.Technology, technology_id, populate_existing=True)
+        if platform is None or not platform.active or technology is None or not technology.active:
+            raise TaxonomyServiceError("PLATFORM_UNAVAILABLE", "所选技术或历史平台已停用或不存在")
         path = {
-            "technology": (
-                {"id": technology.id, "name": technology.name}
-                if technology
-                else {"id": technology_id, "name": None}
-            ),
+            "technology": {"id": technology.id, "name": technology.name},
             "level2": None,
             "level3": None,
-            "displayName": platform.name if platform else None,
+            "displayName": platform.name,
             "legacyPlatformId": generic_platform_id,
         }
         mapping_status = "legacy_pending"
         taxonomy_revision = None
         variant_id = None
     else:
+        if variant.technology_id != technology_id:
+            raise TaxonomyServiceError("PLATFORM_TECHNOLOGY_MISMATCH", "所选平台不属于当前技术")
+        _require_selectable_variant(session, variant)
+        definitions = _selection_definitions(session, technology_id)
+        for level, value_id in ((2, variant.level2_value_id), (3, variant.level3_value_id)):
+            value = _definition_value(session, definitions[level], value_id, actor=actor, value_is_id=True)
+            if value.status != "active":
+                raise TaxonomyServiceError("MENU_VALUE_UNAVAILABLE", "所选菜单内容尚未启用，请重新选择")
         # Copy the creation-time path rather than storing a live reference.
         path = dict(variant.path_snapshot)
         mapping_status = "mapped"
@@ -904,47 +1011,52 @@ def confirm_observation_platform(
     formal intent, so a failure rolls back both operations.
     """
 
+    begin_platform_review_write(session)
     draft = session.scalar(
         select(m.ObservationPlatformDraft).where(
             m.ObservationPlatformDraft.observation_id == observation_id
-        )
+        ).execution_options(populate_existing=True)
     )
     if draft is None:
         raise TaxonomyServiceError("PLATFORM_DRAFT_NOT_FOUND", "当前意向没有待确认平台路径")
     observation = session.get(m.RawIntentObservation, observation_id)
     if observation is None:
         raise TaxonomyServiceError("OBSERVATION_NOT_FOUND", "意向观察不存在")
+    # A replay reads the immutable confirmation, even if the administrator
+    # has since disabled or renamed that leaf.
+    if draft.status == "confirmed":
+        prior_path = intent_path(session, target_type="raw_intent_observation", target_id=observation_id)
+        if prior_path and prior_path["snapshotId"]:
+            return {
+                "observationId": observation_id, "technologyId": draft.technology_id,
+                "genericPlatformId": prior_path["genericPlatformId"],
+                "platformVariantId": prior_path["platformVariantId"],
+                "mappingStatus": prior_path["mappingStatus"], "path": prior_path["path"],
+            }
     if draft.level2_value_id is None or draft.level3_value_id is None:
         raise TaxonomyServiceError("INCOMPLETE_PLATFORM_PATH", "平台路径必须选择完整的二、三级内容")
 
-    values = [
-        session.get(m.PlatformMenuValue, draft.level2_value_id),
-        session.get(m.PlatformMenuValue, draft.level3_value_id),
-    ]
-    if any(item is None for item in values):
-        raise TaxonomyServiceError("MENU_VALUE_NOT_FOUND", "平台路径内容已不存在")
-    for item in values:
-        assert item is not None
-        if item.status == "pending":
+    definitions = _selection_definitions(session, draft.technology_id)
+    level2 = _definition_value(
+        session, definitions[2], draft.level2_value_id, actor=actor, value_is_id=True,
+        allow_pending_id=True,
+    )
+    level3 = _definition_value(
+        session, definitions[3], draft.level3_value_id, actor=actor, value_is_id=True,
+        allow_pending_id=True,
+    )
+    variant = _selection_variant(session, draft.technology_id, level2, level3)
+    pending = [item for item in (level2, level3) if item.status == "pending"]
+    if pending:
+        for item in pending:
             item.status = "active"
             item.activated_by = actor
             item.activated_at = _now()
-
-    # Database sessions deliberately use autoflush=False; publish the status
-    # transition before querying the active Cartesian product.
-    session.flush()
-    variants = materialize_active_variants(
-        session, draft.technology_id, actor=actor
-    )
-    variant = next(
-        (
-            item
-            for item in variants
-            if item.level2_value_id == draft.level2_value_id
-            and item.level3_value_id == draft.level3_value_id
-        ),
-        None,
-    )
+        session.flush()
+        materialize_active_variants(
+            session, draft.technology_id, actor=actor, activated_value_ids={item.id for item in pending},
+        )
+        variant = _selection_variant(session, draft.technology_id, level2, level3)
     if variant is None:
         raise TaxonomyServiceError("PLATFORM_NOT_MATERIALIZED", "无法生成具体产品平台")
 
@@ -958,7 +1070,6 @@ def confirm_observation_platform(
         technology_id=draft.technology_id,
         generic_platform_id=variant.generic_platform_id,
         actor=actor,
-        version_no=1,
     )
     session.flush()
     return {
@@ -1046,6 +1157,7 @@ def intent_path(
 
 __all__ = [
     "TaxonomyServiceError",
+    "begin_platform_review_write",
     "capture_path_snapshot",
     "catalogue",
     "commit_import",

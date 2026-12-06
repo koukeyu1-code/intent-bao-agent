@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -20,12 +21,14 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models as m
+from .local_cors import LocalFrontendCORS, loopback_origins
+from .local_retention import clean_audio_after_restart
 from .auth import (
     ROLE_ADMIN,
     ROLE_USER,
@@ -50,10 +53,12 @@ from .model_settings import ModelSettingsError, ModelSettingsStore
 from .schema_migrations import migrate_database
 from .stage_adapters import get_stage_adapter
 from .presenters import (
+    data_scope_label,
     dashboard_matrix,
     dashboard_summary,
     frontend_compat_dataset,
     iso,
+    package_data_scope,
     public_evidence,
     public_formal_status,
     public_master_data,
@@ -88,7 +93,7 @@ from .services import (
     cancel_active_analysis_runs,
     confirm_observation,
     confirm_speaker,
-    create_analysis_run,
+    submit_analysis_run,
     ensure_ai_snapshot,
     merge_speakers,
     observation_review_snapshot,
@@ -115,6 +120,7 @@ from .taxonomy_excel import (
 )
 from .taxonomy_service import (
     TaxonomyServiceError,
+    begin_platform_review_write,
     catalogue,
     commit_import,
     import_diff,
@@ -265,6 +271,7 @@ def create_app(
         stale_count = mark_stale_analysis_runs_failed(database)
         if stale_count:
             logger.warning("已将 %s 个中断的分析任务标记为处理失败", stale_count)
+        clean_audio_after_restart(database, settings.data_dir)
         analysis_queue.start()
         try:
             yield
@@ -294,14 +301,14 @@ def create_app(
     app.state.taxonomy_previews = {}
     app.include_router(create_auth_router())
 
+    frontend_port = int(os.environ.get("INTENT_BAO_FRONTEND_PORT", "3000"))
+    if not 1 <= frontend_port <= 65535:
+        raise ValueError("INTENT_BAO_FRONTEND_PORT 必须是 1 至 65535 的端口")
+    runtime_dir = os.environ.get("INTENT_BAO_RUNTIME_DIR")
     app.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://localhost:3000",
-            "http://127.0.0.1:3000",
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-        ],
+        LocalFrontendCORS,
+        marker=Path(runtime_dir) / "frontend.meta.json" if runtime_dir else None,
+        allow_origins=sorted(loopback_origins(3000) | loopback_origins(5173) | loopback_origins(frontend_port)),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -474,13 +481,14 @@ def create_app(
             .limit(20)
         ).all()
         compatibility = frontend_compat_dataset(session)
+        projects = compatibility["packageProjects"]
+        project = next((item for item in projects if item["id"] == "project-mnt"), projects[0] if projects else None)
         return {
             "project": {
-                "id": "project-mnt",
-                "name": "MNT客户意向地图试点",
+                **project,
                 "mode": "本地多角色权限",
-                "data_scope": "模拟数据",
-            },
+                "data_scope": package_data_scope(session, project_id=project["id"]),
+            } if project else None,
             "dashboard": dashboard_summary(session),
             "master_data": public_master_data(session),
             "meeting_packages": {
@@ -498,7 +506,7 @@ def create_app(
         data = public_master_data(session)
         return {
             **data,
-            "data_scope": "模拟数据",
+            "data_scope": package_data_scope(session),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -635,16 +643,15 @@ def create_app(
         _get_or_404(session, m.Customer, payload.customer_id, "客户")
         # 幂等重试：同一逻辑提交（同 project + client_request_id）在超时
         # 重发时返回已创建的资料包，而不是重复建包。
-        if payload.client_request_id:
-            existing = session.scalar(
-                select(m.MeetingPackage).where(
-                    m.MeetingPackage.project_id == payload.project_id,
-                    m.MeetingPackage.client_request_id
-                    == payload.client_request_id,
-                )
+        request_key = payload.client_request_id or None
+        if request_key is not None:
+            by_request_key = select(m.MeetingPackage).where(
+                m.MeetingPackage.project_id == payload.project_id,
+                m.MeetingPackage.client_request_id == request_key,
             )
+            existing = session.scalar(by_request_key)
             if existing is not None:
-                return public_package(session, existing)
+                return public_package(session, existing, include_detail=True)
         for attendee in payload.attendees:
             if attendee.function_id:
                 _get_or_404(
@@ -660,11 +667,20 @@ def create_app(
             material_completeness="待检查",
             pdf_exception_reason=payload.pdf_exception_reason,
             retention_days=payload.retention_days,
-            client_request_id=payload.client_request_id,
+            client_request_id=request_key,
             notes=payload.notes,
         )
         session.add(item)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError:
+            session.rollback()
+            if request_key is not None:
+                # 另一个请求可能在查重之后完成提交。回滚后读取已提交的完整资料包。
+                existing = session.scalar(by_request_key)
+                if existing is not None:
+                    return public_package(session, existing, include_detail=True)
+            raise
         for attendee in payload.attendees:
             session.add(
                 m.MeetingAttendee(
@@ -776,32 +792,10 @@ def create_app(
                 )
             except (ModelSettingsError, ValueError) as exc:
                 raise DomainError(422, str(exc)) from exc
-        # A force re-run replaces whatever is queued/running so the new run
-        # never waits behind a stale one in the serial worker.  取消发生在
-        # 全部校验（含 create_analysis_run 的资料校验）通过之后：先取消
-        # 再校验会在校验失败（422）时把正在跑的任务也杀掉，两头落空。
-        run = create_analysis_run(
-            session,
-            package,
-            adapter_name=adapter_name,
-            force=payload.force,
-            settings=settings,
-            adapter=adapter,
-            stage_adapter=stage_adapter,
-            asr_settings=active_model.asr,
+        run, created, cancelled_runs = submit_analysis_run(
+            session, package, adapter_name=adapter_name, force=payload.force, adapter=adapter,
         )
-        cancelled_runs = (
-            cancel_active_analysis_runs(
-                session, package_id, exclude_run_id=run.id
-            )
-            if payload.force
-            else 0
-        )
-        reused = (
-            run.status == "已完成"
-            or app.state.analysis_queue.contains(run.id)
-        )
-        if not reused:
+        if created:
             app.state.analysis_queue.enqueue(
                 run.id,
                 adapter=adapter,
@@ -829,10 +823,10 @@ def create_app(
             "stages": [public_task(item) for item in tasks],
             "message": (
                 "已有分析任务正在后台处理中，请等待完成后刷新查看。"
-                if reused and run.status == "运行中"
+                if not created and run.status in {"排队中", "运行中"}
                 else (
                     "检测到相同条件的历史已完成分析，直接复用该结果。"
-                    if reused
+                    if not created
                     else (
                         "分析任务已进入后台队列；可在“会议资料包”中查看"
                         "实时进度，完成后结果自动落库。"
@@ -972,27 +966,13 @@ def create_app(
                 )
             except (ModelSettingsError, ValueError) as exc:
                 raise DomainError(422, str(exc)) from exc
-        run = create_analysis_run(
-            session,
-            package,
-            adapter_name=adapter_name,
-            force=True,
-            settings=settings,
-            adapter=adapter,
-            stage_adapter=stage_adapter,
-            asr_settings=active_model.asr,
+        run, created, _ = submit_analysis_run(
+            session, package, adapter_name=adapter_name, force=True, adapter=adapter, retry_source_id=original.id,
         )
-        # 与分析接口同一原则：校验通过、新任务落库之后再取消旧任务
-        #（含被重试的那个），避免校验失败时把还在跑的任务一并杀掉。
-        cancelled = cancel_active_analysis_runs(
-            session, package.id, exclude_run_id=run.id
-        )
-        app.state.analysis_queue.enqueue(
-            run.id,
-            adapter=adapter,
-            stage_adapter=stage_adapter,
-            asr_settings=active_model.asr,
-        )
+        if created:
+            app.state.analysis_queue.enqueue(
+                run.id, adapter=adapter, stage_adapter=stage_adapter, asr_settings=active_model.asr,
+            )
         tasks = session.scalars(
             select(m.ProcessingTask)
             .where(m.ProcessingTask.analysis_run_id == run.id)
@@ -1010,8 +990,8 @@ def create_app(
             },
             "stages": [public_task(item) for item in tasks],
             "message": (
-                f"已重新创建分析任务 {run.id} 并进入后台队列；"
-                "完成后可通过任务接口查看进度。"
+                f"已重新创建分析任务 {run.id} 并进入后台队列。" if created
+                else "相同资料的替换任务已经提交，可通过任务接口查看进度。"
             ),
         }
 
@@ -1398,6 +1378,7 @@ def create_app(
     ) -> dict:
         """Save reviewed intent fields and its platform path atomically."""
 
+        begin_platform_review_write(session)
         item = _get_visible_observation_or_404(session, observation_id)
         if item.version != payload.version:
             raise HTTPException(
@@ -1503,6 +1484,7 @@ def create_app(
         session: DbSession,
         user: EditorUser,
     ) -> dict:
+        begin_platform_review_write(session)
         item = _get_visible_observation_or_404(session, observation_id)
         if item.version != payload.version:
             raise DomainError(
@@ -1704,10 +1686,11 @@ def create_app(
                 m.FormalIntentStatus.version_no.desc(),
             )
         ).all()
+        rows = [public_formal_status(session, item) for item in items]
         return {
-            "items": [public_formal_status(session, item) for item in items],
-            "total": len(items),
-            "data_scope": "模拟数据",
+            "items": rows,
+            "total": len(rows),
+            "data_scope": data_scope_label(scope for row in rows for scope in row["data_scopes"]),
         }
 
     @app.get("/api/meta/attitudes", tags=["系统"])

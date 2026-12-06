@@ -4,7 +4,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .filesystem_security import harden_data_directory
+from .filesystem_security import DataDirectorySecurityError, harden_data_directory
 
 
 @dataclass(frozen=True)
@@ -24,13 +24,18 @@ class Settings:
         data_dir: str | Path | None = None,
     ) -> "Settings":
         server_dir = Path(__file__).resolve().parents[1]
-        resolved_data_dir = Path(
+        configured_dir = Path(
             data_dir or os.getenv("INTENT_BAO_DATA_DIR", server_dir / "data")
-        ).resolve()
-        resolved_data_dir.mkdir(parents=True, exist_ok=True)
+        )
+        # Keep the final component literal until we have checked it. Resolving
+        # first would redirect permissions and startup writes into its target.
+        if configured_dir.is_symlink():
+            raise DataDirectorySecurityError("本地数据目录不能是符号链接。")
+        configured_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        harden_data_directory(configured_dir)
+        resolved_data_dir = configured_dir.resolve()
         for child in ("database", "projects", "logs", "temp"):
-            (resolved_data_dir / child).mkdir(parents=True, exist_ok=True)
-        harden_data_directory(resolved_data_dir)
+            (resolved_data_dir / child).mkdir(mode=0o700, parents=True, exist_ok=True)
 
         resolved_database_url = database_url or os.getenv(
             "INTENT_BAO_DATABASE_URL",

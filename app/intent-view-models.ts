@@ -15,6 +15,25 @@ export const ADOPTION_STAGE_ORDER: AdoptionStage[] = [
   "暂停／放弃",
 ];
 
+export interface EvidenceSelection {
+  evidenceId: string;
+  statusKey?: string;
+  historyId?: string;
+}
+
+export function resolveEvidenceDecision(
+  data: Pick<MvpDataset, "formalIntents" | "intents" | "history">,
+  { evidenceId, statusKey, historyId }: EvidenceSelection,
+) {
+  const matches = (id: string, key: string) => id === evidenceId && (!statusKey || key === statusKey);
+  if (historyId) {
+    return data.history.find((row) => row.id === historyId && matches(row.evidenceId, row.intentId));
+  }
+  return data.formalIntents.find((row) => matches(row.evidenceId, row.statusKey))
+    ?? data.history.find((row) => matches(row.evidenceId, row.intentId))
+    ?? (!statusKey ? data.intents.find((row) => row.evidenceId === evidenceId) : undefined);
+}
+
 export interface FormalScopeGroup {
   key: string;
   customer: string;
@@ -193,6 +212,9 @@ export const computeOverviewMetrics = (
   };
 };
 
+export const intentBottlenecks = (intent: IntentObservation): string[] =>
+  intent.bottlenecks ?? (intent.blocker && intent.blocker !== "暂无明确卡点" ? [intent.blocker] : []);
+
 export const buildIntentConfirmPayload = (
   intent: IntentObservation,
   action: "confirm" | "unknown",
@@ -210,10 +232,7 @@ export const buildIntentConfirmPayload = (
   is_resistance:
     action === "confirm" &&
     (intent.attitude === 1 || intent.attitude === 2),
-  bottlenecks:
-    intent.blocker && intent.blocker !== "暂无明确卡点"
-      ? [intent.blocker]
-      : [],
+  bottlenecks: intentBottlenecks(intent),
   note:
     action === "unknown"
       ? "当前证据不足，保留未知；不改写采用阶段"

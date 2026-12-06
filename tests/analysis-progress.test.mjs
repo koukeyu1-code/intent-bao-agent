@@ -58,6 +58,20 @@ test("alignment warnings retain completed status, partial success and material d
   }]);
 });
 
+test("identity recommendations may need manual review after a completed run", () => {
+  const identity = task("current", "已完成", { stage: "身份辅助匹配", analysisRunStatus: "已完成",
+    result: { has_warnings: true, warning: "推荐服务超时，请人工核对说话人。" },
+  });
+  const alignment = task("current", "已完成", { stage: "资料对齐", analysisRunStatus: "已完成",
+    result: { has_warnings: true, unmatched_count: 2 },
+  });
+  assert.equal(analysisOutcome([identity]), "completed");
+  assert.match(describeProcessingTask(identity), /推荐服务超时/);
+  assert.match(processingTaskStatusLabel(identity), /已完成，身份推荐未完成，请人工核对/);
+  assert.match(analysisRunStatusLabel([alignment, identity]), /有未对齐项，身份推荐未完成/);
+  assert.equal(analysisRunStatusLabel([{ ...identity, status: "已取消", analysisRunStatus: "已取消" }]), "已取消");
+});
+
 test("processed alignment batches are not counted as successful and warnings never hide failure or cancellation", () => {
   const alignment = task("current", "处理中", { stage: "资料对齐", analysisRunStatus: "运行中",
     result: { batches: 24, processed_batches: 2, completed_batches: 1, has_warnings: true, unmatched_count: 1 },

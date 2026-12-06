@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { formatGoldenRecord, parseGoldenRecords } from "../app/evaluation-tsv.ts";
+import { defaultTechnologyId } from "../app/platform-taxonomy.ts";
 
 import {
   assertIntentReadyForSave,
   intentConfirmationRisks,
+  latestRefresh,
   pendingUploadIds,
   prepareIntentConfirmation,
   preparePlatformDraftForSave,
@@ -151,6 +154,51 @@ test("bulk write counts only records still present in the current scope", () => 
   );
 });
 
+test("保存草稿只兼容省略叶子的旧菜单，显式空、停用和待确认叶子均拒绝", () => {
+  const draft = { technologyId: "tech-trimode", level2ValueId: "size-27", level3ValueId: "resolution-qhd" };
+  const technology = taxonomy.technologies[0];
+  const originalLeaf = technology.leaves[0];
+  for (const leaves of [[], [{ ...originalLeaf, status: "inactive" }], [{ ...originalLeaf, status: "pending" }]]) {
+    const current = { technologies: [{ ...technology, leaves }] };
+    assert.throws(() => preparePlatformDraftForSave(current, draft), /不能形成有效产品平台/);
+    assert.throws(() => preparePlatformDraftForSave(current, {
+      technologyId: draft.technologyId, level2NewValue: "２７.００", level3NewValue: "qhd",
+    }), /不能形成有效产品平台/);
+    assert.deepEqual(preparePlatformDraftForSave(current, {
+      technologyId: draft.technologyId, level2ValueId: "size-27", level3NewValue: " 新分辨率 ",
+    }), { technologyId: draft.technologyId, level2ValueId: "size-27", level3NewValue: "新分辨率" });
+  }
+  const legacyTechnology = { ...technology };
+  delete legacyTechnology.leaves;
+  assert.deepEqual(preparePlatformDraftForSave({ technologies: [legacyTechnology] }, draft), draft);
+  assert.deepEqual(preparePlatformDraftForSave(taxonomy, {
+    technologyId: draft.technologyId, level2NewValue: "27.00", level3NewValue: " ＱＨＤ ",
+  }), draft);
+});
+
+test("草稿能继续同名待确认提案，但不可将待确认值当作现有 ID 或以新增名称选用停用值", () => {
+  const current = structuredClone(taxonomy);
+  const technology = current.technologies[0];
+  const draft = { technologyId: technology.id, level2ValueId: "size-27", level3ValueId: "resolution-qhd" };
+  for (const status of ["inactive", "pending"]) {
+    assert.throws(() => preparePlatformDraftForSave({
+      technologies: [{ ...technology, status }],
+    }, draft), /技术尚未启用/);
+    for (const level of [0, 1]) {
+      const copy = structuredClone(current);
+      copy.technologies[0].levels[level].values[0].status = status;
+      assert.throws(() => preparePlatformDraftForSave(copy, draft), /内容尚未启用/);
+    }
+  }
+  const proposed = { technologyId: technology.id, level2NewValue: "34", level3ValueId: "resolution-qhd" };
+  technology.levels[0].values.push({ id: "pending-size", name: "34", status: "pending" });
+  assert.deepEqual(preparePlatformDraftForSave(current, proposed), proposed);
+  technology.leaves.push({ ...technology.leaves[0], level2ValueId: "pending-size", status: "inactive" });
+  assert.throws(() => preparePlatformDraftForSave(current, proposed), /不能形成有效产品平台/);
+  technology.levels[0].values.at(-1).status = "inactive";
+  assert.throws(() => preparePlatformDraftForSave(current, proposed), /同名平台内容已停用/);
+});
+
 test("meeting retry skips materials already uploaded to the created package", () => {
   assert.deepEqual(
     pendingUploadIds(
@@ -233,4 +281,37 @@ test("manual review requires a meaningful reason and never bypasses identity, ev
     buildIntentConfirmPayload(confirmableIntent, "unknown", "不能变成确认理由").note,
     "当前证据不足，保留未知；不改写采用阶段",
   );
+});
+
+test("evaluation templates preserve source quotes, newlines, tabs and empty optional fields", () => {
+  const record = {quote: '  客户说："支持"\t还需验证\r\n 请提供样品。', technology_id: null,
+    function_id: null, attitude_level: 5, adoption_stage: null};
+  const second = {...record, quote: '普通引文', attitude_level: null};
+  assert.deepEqual(parseGoldenRecords([record, second].map(formatGoldenRecord).join("\r\n")), [record, second]);
+  assert.throws(() => parseGoldenRecords("\ttech-A\t职能"), /第一列原文/);
+  assert.throws(() => parseGoldenRecords('"未闭合\n行'), /未闭合/);
+  assert.throws(() => parseGoldenRecords("引文\t技术\t\t6"), /态度档位/);
+});
+
+test("an older load or failure resolves to the current dataset without publishing stale data", async () => {
+  for (const staleFails of [false, true]) {
+    const requests = [], published = [];
+    const refresh = latestRefresh(() => new Promise((resolve, reject) => requests.push({resolve, reject})), (data) => published.push(data));
+    const old = refresh();
+    const newer = refresh();
+    requests[1].resolve("新数据");
+    assert.equal(await newer, "新数据");
+    if (staleFails) requests[0].reject(new Error("已过时"));
+    else requests[0].resolve("旧数据");
+    assert.equal(await old, "新数据");
+    assert.deepEqual(published, ["新数据"]);
+  }
+});
+
+test("default technology follows the active MiniLED code or display name, including a renamed code", () => {
+  const other = {id: "other", name: "其他", levels: []};
+  const mini = {id: "mini", name: "MiniLED背光", levels: []};
+  assert.equal(defaultTechnologyId({technologies:[other, mini]}), "mini");
+  assert.equal(defaultTechnologyId({technologies:[other, {...mini, name:"改名", code:"MINI_LED_BACKLIGHT"}]}), "mini");
+  assert.equal(defaultTechnologyId({technologies:[{...mini, status:"inactive"}, other]}), "other");
 });

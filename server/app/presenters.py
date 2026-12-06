@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Any
 
@@ -20,6 +21,20 @@ from .services import ai_original_snapshot
 
 def iso(value: date | datetime | None) -> str | None:
     return value.isoformat() if value is not None else None
+
+
+def data_scope_label(scopes: Iterable[str]) -> str:
+    values = sorted(set(scopes))
+    if not values:
+        return "暂无资料"
+    return values[0] if len(values) == 1 else f"混合数据（{'、'.join(values)}）"
+
+
+def package_data_scope(session: Session, *, project_id: str | None = None) -> str:
+    query = select(m.MeetingPackage.data_scope).distinct()
+    if project_id is not None:
+        query = query.where(m.MeetingPackage.project_id == project_id)
+    return data_scope_label(session.scalars(query))
 
 
 def entity_ref(item: Any | None) -> dict[str, Any] | None:
@@ -630,10 +645,14 @@ def public_formal_status(
     )
     evidence_items: list[dict[str, Any]] = []
     source_observations: list[m.RawIntentObservation] = []
+    source_scopes: set[str] = set()
     for observation_id in item.source_observation_ids or []:
         observation = get_visible_observation(session, observation_id)
         if observation:
             source_observations.append(observation)
+            package = session.get(m.MeetingPackage, observation.package_id)
+            if package:
+                source_scopes.add(package.data_scope)
         if observation and observation.evidence_id:
             evidence = session.get(m.EvidenceFragment, observation.evidence_id)
             if evidence:
@@ -678,6 +697,7 @@ def public_formal_status(
             if observation.resistance_reason
         ],
         "source_observation_ids": item.source_observation_ids or [],
+        "data_scopes": sorted(source_scopes) or ["来源未标注"],
         "evidence": evidence_items,
         "evidence_count": len(evidence_items),
         "effective_at": iso(item.effective_at),
@@ -722,7 +742,7 @@ def dashboard_matrix(
             "generic_platforms": master["generic_platforms"],
             "customer_functions": master["customer_functions"],
         },
-        "data_scope": "模拟数据",
+        "data_scope": data_scope_label(scope for item in items for scope in item["data_scopes"]),
         "updated_at": iso(
             max((item.updated_at for item in formal_items), default=datetime.now())
         ),
@@ -782,8 +802,8 @@ def dashboard_summary(session: Session) -> dict[str, Any]:
         )
     )
     return {
-        "data_scope": "模拟数据",
-        "notice": "当前为模拟数据流程演示，85%是后续真实样本验证目标，并非已实现结果。",
+        "data_scope": package_data_scope(session),
+        "notice": "85%是后续真实样本验证目标，并非已实现结果。",
         "updated_at": iso(latest_formal_updated_at or datetime.now()),
         "metrics": {
             "meeting_packages": package_total,
@@ -1093,6 +1113,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             "supportReason": observation.support_reason
             or "尚无明确支持理由",
             "highlightSpec": observation.highlight_spec or "",
+            "bottlenecks": list(observation.bottlenecks or []),
             "blocker": "、".join(observation.bottlenecks or [])
             or observation.resistance_reason
             or observation.uncertainty_reason
@@ -1124,6 +1145,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             evidence_by_id[evidence.id] = {
                 "id": evidence.id,
                 "meetingId": evidence.package_id,
+                "dataClass": package.data_scope if package else None,
                 "meetingTitle": package.title if package else "",
                 "meetingDate": iso(package.meeting_date) if package else "",
                 "speaker": (
@@ -1212,6 +1234,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
                 "description": formal.change_note
                 or "产品规划负责人基于会议证据确认正式状态。",
                 "attitude": formal.attitude_level,
+                "blocker": "、".join(formal.bottlenecks or []) or "暂无明确卡点",
                 "adoptionStage": adoption.stage
                 if adoption
                 else "未明确／未进入",
@@ -1292,7 +1315,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             for item in maps["technologies"].values()
         ],
         "customers": [
-            dictionary_item(item, "customer", "比赛演示脱敏客户")
+            dictionary_item(item, "customer", "客户字典")
             for item in maps["customers"].values()
         ],
         "platforms": [
@@ -1324,6 +1347,12 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
         ],
     }
     return {
+        "packageProjects": [
+            {"id": project.id, "name": project.name}
+            for project in session.scalars(
+                select(m.Project).where(m.Project.active.is_(True)).order_by(m.Project.name, m.Project.id)
+            )
+        ],
         "meetings": meetings,
         "speakers": speakers,
         "intents": intents,

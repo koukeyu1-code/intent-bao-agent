@@ -103,11 +103,12 @@ class MockAsrAdapter(AsrAdapter):
         *,
         language: str | None,
         hotwords: list[str],
+        duration_ms: int | None = None,
     ) -> AsrResult:
         segments = [
             AsrSegment(
                 start_ms=0,
-                end_ms=30_000,
+                end_ms=min(30_000, duration_ms) if duration_ms is not None else 30_000,
                 text="模拟转写片段：该材料为模拟数据，不代表真实语音内容。",
                 speaker_label="Speaker A",
                 confidence=0.5,

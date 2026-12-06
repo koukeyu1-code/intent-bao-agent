@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect, text
+from alembic.script import ScriptDirectory
+from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy.exc import IntegrityError
 
+from app import models as m
 from app.database import Database
 from app.schema_migrations import SchemaMigrationError, migrate_database
 
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
-REVISION = "0009_package_client_request_id"
 REVISION_TABLES = {
     "app_users",
     "app_sessions",
@@ -60,7 +63,7 @@ def test_migration_reaches_0003_for_fresh_and_pre_alembic_databases(
         revision = connection.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-    assert revision == REVISION
+    assert revision == ScriptDirectory.from_config(config).get_current_head()
     assert REVISION_TABLES <= set(schema.get_table_names())
     assert MEDIA_TABLES <= set(schema.get_table_names())
     assert "ai_snapshot" in {
@@ -86,6 +89,45 @@ def test_migrated_schema_matches_current_models(tmp_path: Path) -> None:
     command.check(config)
 
 
+def test_duplicate_legacy_create_keys_preserve_packages_and_attendees(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'old-keys.db'}"
+    config = _config(url)
+    command.upgrade(config, "0010_package_request_unique")
+    command.downgrade(config, "0009_package_client_request_id")
+    db = Database(url)
+    with db.session() as session:
+        session.add_all([
+            m.Project(id="p", name="项目甲"), m.Project(id="q", name="项目乙"),
+            m.Customer(id="c", code="c", name="客户", display_name="客户"),
+        ])
+        session.flush()
+        for package_id, project, key in [
+            ("first", "p", "retry"), ("second", "p", "retry"),
+            ("other-project", "q", "retry"), ("without-key", "p", ""),
+        ]:
+            session.add(m.MeetingPackage(
+                id=package_id, project_id=project, customer_id="c", title=package_id,
+                meeting_date=date(2026, 11, 20), client_request_id=key,
+            ))
+            session.flush()
+            session.add(m.MeetingAttendee(package_id=package_id, display_name=package_id))
+        session.commit()
+    migrate_database(SERVER_ROOT, url)
+    with db.session() as session:
+        packages = session.scalars(select(m.MeetingPackage)).all()
+        assert {item.id: item.client_request_id for item in packages} == {
+            "first": "retry", "second": None, "other-project": "retry", "without-key": None,
+        }
+        assert {item.id: item.title for item in packages} == {item.id: item.id for item in packages}
+        attendees = session.execute(select(m.MeetingAttendee.package_id, m.MeetingAttendee.display_name))
+        assert dict(attendees.all()) == {item.id: item.id for item in packages}
+        session.get(m.MeetingPackage, "second").client_request_id = "retry"
+        with pytest.raises(IntegrityError):
+            session.flush()
+        session.rollback()
+    db.engine.dispose()
+
+
 def test_startup_migration_backs_up_and_upgrades_pre_alembic_database(
     tmp_path: Path,
 ) -> None:
@@ -104,7 +146,7 @@ def test_startup_migration_backs_up_and_upgrades_pre_alembic_database(
 
     result = migrate_database(SERVER_ROOT, url)
 
-    assert result.revision == REVISION
+    assert result.revision == ScriptDirectory.from_config(_config(url)).get_current_head()
     assert result.migrated is True
     assert result.backup_path is not None and result.backup_path.is_file()
     schema = inspect(create_engine(url))

@@ -33,14 +33,23 @@ export function hasUnalignedMaterials(task: ProcessingTask) {
     || (Array.isArray(result.unaligned_batches) && result.unaligned_batches.length > 0);
 }
 
+export function analysisCompletionWarning(tasks: ProcessingTask[]) {
+  const warnings: string[] = [];
+  if (tasks.some(hasUnalignedMaterials)) warnings.push("有未对齐项");
+  if (tasks.some(task => task.stage === "身份辅助匹配" && task.result?.has_warnings === true)) {
+    warnings.push("身份推荐未完成，请人工核对");
+  }
+  return warnings.length ? warnings.join("，") : undefined;
+}
+
 export function processingTaskStatusLabel(task: ProcessingTask) {
-  return task.status === "已完成" && hasUnalignedMaterials(task)
-    ? "已完成，有未对齐项" : task.status;
+  const warning = task.status === "已完成" && analysisCompletionWarning([task]);
+  return warning ? `已完成，${warning}` : task.status;
 }
 
 export function analysisRunStatusLabel(tasks: ProcessingTask[]) {
-  return analysisOutcome(tasks) === "completed" && tasks.some(hasUnalignedMaterials)
-    ? "已完成，有未对齐项" : tasks[0]?.analysisRunStatus ?? "以阶段状态为准";
+  const warning = analysisOutcome(tasks) === "completed" && analysisCompletionWarning(tasks);
+  return warning ? `已完成，${warning}` : tasks[0]?.analysisRunStatus ?? "以阶段状态为准";
 }
 
 function nextPoll(signal: AbortSignal) {
@@ -95,6 +104,9 @@ export function formatTaskTime(value?: string) {
 export function describeProcessingTask(task: ProcessingTask, now = Date.now()) {
   const result = task.result ?? {};
   const parts: string[] = [];
+  if (task.stage === "身份辅助匹配" && typeof result.warning === "string") {
+    parts.push(result.warning);
+  }
   const transcription = result.transcription && typeof result.transcription === "object"
     ? result.transcription as Record<string, unknown> : undefined;
   const total = transcription?.jobs ?? result.total;

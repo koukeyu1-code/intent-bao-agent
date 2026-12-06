@@ -302,24 +302,25 @@ try {
 
     if (-not $backendHealthy) {
         Write-Host "正在启动后端服务（端口 $BackendPort）..." -ForegroundColor Cyan
-        # Keep the backend as the direct child process so its PID can be
-        # checked against the listening port.  Passing the isolated data
-        # directory in Python avoids relying on parent-shell environment state.
-        $escapedDataDir = (Resolve-Path -LiteralPath $DataDir).Path.Replace('\', '\\').Replace("'", "\\'")
-        $escapedBackendRoot = $backendRoot.Replace('\', '\\').Replace("'", "\\'")
-        $backendEntry = Join-Path $RuntimeDir "intent_bao_backend_entry.py"
-        @"
-import sys
-sys.path.insert(0, '$escapedBackendRoot')
-from app.main import create_app
-app = create_app(data_dir='$escapedDataDir')
-"@ | Set-Content -LiteralPath $backendEntry -Encoding UTF8
-        $backendProcess = Start-HiddenProcess `
-            -FilePath $venvPython `
-            -Arguments "-m uvicorn intent_bao_backend_entry:app --host 127.0.0.1 --port $BackendPort" `
-            -WorkingDirectory $RuntimeDir `
-            -StandardOutputPath (Join-Path $logDir "backend.out.log") `
-            -StandardErrorPath (Join-Path $logDir "backend.err.log")
+        $previousDataDir = $env:INTENT_BAO_DATA_DIR
+        $previousFrontendPort = $env:INTENT_BAO_FRONTEND_PORT
+        $previousRuntimeDir = $env:INTENT_BAO_RUNTIME_DIR
+        try {
+            $env:INTENT_BAO_DATA_DIR = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDir)
+            $env:INTENT_BAO_FRONTEND_PORT = [string]$FrontendPort
+            $env:INTENT_BAO_RUNTIME_DIR = (Resolve-Path -LiteralPath $RuntimeDir).Path
+            $backendProcess = Start-HiddenProcess `
+                -FilePath $venvPython `
+                -Arguments "-m uvicorn app.main:create_app --factory --host 127.0.0.1 --port $BackendPort" `
+                -WorkingDirectory $backendRoot `
+                -StandardOutputPath (Join-Path $logDir "backend.out.log") `
+                -StandardErrorPath (Join-Path $logDir "backend.err.log")
+        }
+        finally {
+            $env:INTENT_BAO_DATA_DIR = $previousDataDir
+            $env:INTENT_BAO_FRONTEND_PORT = $previousFrontendPort
+            $env:INTENT_BAO_RUNTIME_DIR = $previousRuntimeDir
+        }
         $startedProcesses += $backendProcess
     }
     if (-not $frontendHealthy) {

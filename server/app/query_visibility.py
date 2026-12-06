@@ -4,12 +4,14 @@ from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.orm import Session
 
 from . import models as m
+from .domain import SUPERSEDED_DRAFT_STATUS
 
 
 def visible_observation_clause():
     """Return the business-query gate for model-produced observations.
 
-    Rows created before analysis-run provenance was introduced remain visible.
+    Superseded AI drafts are kept for audit but excluded from business queries.
+    Other rows created before analysis-run provenance was introduced remain visible.
     Provenanced rows are visible only after their run completed successfully and
     while no cancellation request is attached to that run.
     """
@@ -21,9 +23,9 @@ def visible_observation_clause():
             m.AnalysisRun.cancel_requested_at.is_(None),
         )
     ).correlate(m.RawIntentObservation)
-    return or_(
-        m.RawIntentObservation.analysis_run_id.is_(None),
-        successful_run,
+    return and_(
+        m.RawIntentObservation.status != SUPERSEDED_DRAFT_STATUS,
+        or_(m.RawIntentObservation.analysis_run_id.is_(None), successful_run),
     )
 
 

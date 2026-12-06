@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import * as authApi from "../app/auth-api.ts";
 import * as intentViewModels from "../app/intent-view-models.ts";
+import { uploadProgressLabel } from "../app/workflow-guards.ts";
 import { componentHarness, elements, loadModule, renderedText } from "./helpers/component-harness.mjs";
 
 const client = await loadModule("../../app/api-client.ts", {
@@ -24,6 +25,80 @@ async function withClientFetch(fetch, callback) {
     else globalThis.window = originalWindow;
   }
 }
+
+test("all parts of a dataset refresh receive the full 30-second budget", async () => {
+  const budgets = new Map();
+  let nextTimeout;
+  await withClientFetch(async (url) => {
+    const { pathname } = new URL(url);
+    budgets.set(pathname, nextTimeout);
+    if (pathname.endsWith("/bootstrap")) {
+      return Response.json({ meetings: [], speakers: [], intents: [], evidence: [], history: [], dictionaries: {} });
+    }
+    return Response.json({ items: [] });
+  }, async () => {
+    window.setTimeout = (_callback, ms) => { nextTimeout = ms; return 0; };
+    await client.loadBootstrapDataset();
+  });
+  assert.deepEqual(Object.fromEntries(budgets), {
+    "/api/bootstrap": 30_000, "/api/formal-intent-statuses": 30_000, "/api/platform-taxonomy": 30_000,
+  });
+});
+
+test("review writes preserve each bottleneck, including punctuation and an explicitly empty list", async () => {
+  const payloads = [];
+  await withClientFetch(async (_url, init) => {
+    payloads.push(JSON.parse(init.body).bottlenecks);
+    return Response.json({
+      observation: { suggested_adoption_stage: "内部评估" },
+      formal_status: { is_current: true, adoption_stage: "内部评估" },
+    });
+  }, async () => {
+    for (const values of [["成本、交期", "功耗"], []]) {
+      const intent = {
+        id: "sample", attitude: 4, adoptionStage: "内部评估", version: 1,
+        blocker: "历史说明", bottlenecks: values,
+      };
+      for (const action of ["confirm", "return", "unknown"]) await client.updateIntentStatus(intent, action);
+      await client.updateIntentSuggestion(intent);
+      await client.updateIntentReviewDraft(intent);
+      assert.deepEqual(payloads.splice(0), Array(5).fill(values));
+    }
+    assert.deepEqual(intentViewModels.intentBottlenecks({ blocker: "旧记录、仍是同一条" }), ["旧记录、仍是同一条"]);
+  });
+});
+
+test("evidence from older servers inherits its own meeting's data class", async () => {
+  await withClientFetch(async (url) => {
+    if (!new URL(url).pathname.endsWith("/bootstrap")) return Response.json({ items: [] });
+    return Response.json({
+      meetings: [{ id: "m", dataClass: "授权脱敏数据" }], speakers: [], intents: [], history: [], dictionaries: {},
+      evidence: [{ id: "e", meetingId: "m" }, { id: "unlinked", meetingId: "missing" }],
+    });
+  }, async () => {
+    const { evidence } = await client.loadBootstrapDataset();
+    assert.equal(evidence[0].dataClass, "授权脱敏数据");
+    assert.equal(evidence[1].dataClass, undefined);
+  });
+});
+
+test("create and confirm timeouts surface a distinct unknown write outcome", async () => {
+  const timeouts = [];
+  await withClientFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  }), async () => {
+    window.setTimeout = (callback, ms) => { timeouts.push(ms); queueMicrotask(callback); return 0; };
+    const payload = { projectId: "p", title: "临时核对", customer: "c", date: "2026-11-20", dataClass: "模拟数据" };
+    for (const write of [
+      () => client.createMeetingPackage(payload, "same-key"),
+      () => client.updateIntentStatus({ id: "i", version: 1, attitude: 4, adoptionStage: "内部评估" }, "confirm"),
+    ]) {
+      await assert.rejects(write, (error) =>
+        error instanceof client.WriteOutcomeUnknownError && /结果未知，请刷新核对/.test(error.message));
+    }
+  });
+  assert.deepEqual(timeouts, [20_000, 20_000]);
+});
 
 
 test("business API shares the auth base and sends Bearer without cookies", async () => {
@@ -51,6 +126,89 @@ test("business API shares the auth base and sends Bearer without cookies", async
     /NEXT_PUBLIC_INTENT_BAO_API_BASE = "http:\/\/127\.0\.0\.1:\$BackendPort\/api"/,
   );
   assert.doesNotMatch(launcher, /HttpOnly|SameSite|login cookie/i);
+});
+
+test("package creation uses server project, customer and function identifiers verbatim", async () => {
+  await withClientFetch(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.project_id, "project-new");
+    assert.equal(body.customer_id, "buyer-42");
+    assert.equal(body.attendees[0].function_id, "optical-team");
+    return Response.json({id:"new-package"});
+  }, async () => {
+    const created = await client.createMeetingPackage({
+      projectId:"project-new", customer:"buyer-42", date:"2026-11-20", dataClass:"授权脱敏数据",
+      title:"试制", attendeeName:"测试参会人", attendeeFunction:"optical-team",
+    }, "retry-key");
+    assert.equal(created.id, "new-package");
+  });
+});
+
+test("large uploads report transmitted bytes until the server responds, with no elapsed-time cutoff", async () => {
+  const original = globalThis.XMLHttpRequest;
+  const progress = [], headers = {};
+  const requests = [];
+  try {
+    globalThis.XMLHttpRequest = class {
+      upload = {};
+      open(method, url) { assert.equal(method, "POST"); assert.match(url, /\/meeting-packages\/id\/files$/); }
+      setRequestHeader(key, value) { headers[key] = value; }
+      send(body) { assert.equal(body.get("file").name, "test.mp4"); requests.push(this); }
+    };
+    await withClientFetch(() => { throw new Error("不应使用 fetch"); }, async () => {
+      window.location = new URL("http://127.0.0.1:3000/");
+      window.setTimeout = () => { throw new Error("正在进行的大文件传输不应设置总时长上限"); };
+      const uploading = client.uploadMeetingMaterial("id", new File(["sample"], "test.mp4"), (p) => progress.push(p));
+      const [xhr] = requests;
+      assert.equal(xhr.withCredentials, false);
+      assert.equal(headers.Authorization, "Bearer test-only-token");
+      assert.ok(!xhr.timeout);
+      for (const loaded of [1, 45, 99.9]) xhr.upload.onprogress({loaded, total:100, lengthComputable:true});
+      assert.deepEqual(progress, [1, 45, 99]);
+      xhr.upload.onload();
+      assert.equal(uploadProgressLabel(progress.at(-1)), "等待服务端确认");
+      Object.assign(xhr, {status:201, responseText:'{"id":"file-id"}'});
+      xhr.onload();
+      assert.deepEqual(await uploading, {id:"file-id"});
+    });
+  } finally {
+    if (original === undefined) delete globalThis.XMLHttpRequest;
+    else globalThis.XMLHttpRequest = original;
+  }
+});
+
+test("a successful HTTP response without an upload receipt is an unknown outcome", async () => {
+  await withClientFetch(async () => new Response("<html>proxy</html>", { status: 200 }), async () => {
+    const progress = [];
+    await assert.rejects(
+      client.uploadMeetingMaterial("id", new File(["sample"], "test.txt"), (p) => progress.push(p)),
+      client.WriteOutcomeUnknownError,
+    );
+    assert.deepEqual(progress, []);
+  });
+});
+
+test("same-origin upload omits cookies and shows indeterminate progress until the response", async () => {
+  const original = globalThis.XMLHttpRequest;
+  let respond;
+  const progress = [];
+  try {
+    globalThis.XMLHttpRequest = class { constructor() { throw new Error("不得发送同源 cookie"); } };
+    await withClientFetch((_url, init) => {
+      assert.equal(init.credentials, "omit");
+      return new Promise((resolve) => { respond = resolve; });
+    }, async () => {
+      window.location = new URL(client.API_BASE);
+      const upload = client.uploadMeetingMaterial("p", new File(["txt"], "测试.txt"), (value) => progress.push(value));
+      assert.equal(uploadProgressLabel(progress.at(-1)), "上传中");
+      respond(Response.json({id:"file"}, {status:201}));
+      assert.deepEqual(await upload, {id:"file"});
+      assert.deepEqual(progress, [100]);
+    });
+  } finally {
+    if (original === undefined) delete globalThis.XMLHttpRequest;
+    else globalThis.XMLHttpRequest = original;
+  }
 });
 
 test("intent review fields and platform path use one atomic API request", async () => {

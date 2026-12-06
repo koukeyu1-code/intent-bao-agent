@@ -11,10 +11,12 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -282,6 +284,9 @@ class Alias(Base, AuditColumns):
 
 class MeetingPackage(Base, AuditColumns):
     __tablename__ = "meeting_packages"
+    __table_args__ = (
+        Index("uq_meeting_package_project_request", "project_id", "client_request_id", unique=True),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
@@ -357,6 +362,10 @@ class MaterialFile(Base, AuditColumns):
 
 class AnalysisRun(Base, AuditColumns):
     __tablename__ = "analysis_runs"
+    __table_args__ = (
+        Index("uq_package_active_analysis", "package_id", unique=True,
+              sqlite_where=text("status IN ('排队中', '运行中')")),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
     package_id: Mapped[str] = mapped_column(
@@ -364,6 +373,9 @@ class AnalysisRun(Base, AuditColumns):
     )
     adapter: Mapped[str] = mapped_column(String(64), default="mock")
     model_name: Mapped[str] = mapped_column(String(128), default="mock-intent-v1")
+    material_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    force_source: Mapped[str | None] = mapped_column(String(64))
+    worker_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     prompt_version: Mapped[str] = mapped_column(String(64), default="intent-prompt-v1")
     rule_version: Mapped[str] = mapped_column(String(64), default="business-rule-v1")
     status: Mapped[str] = mapped_column(String(32), default="排队中")
@@ -534,6 +546,9 @@ class RawIntentObservation(Base, AuditColumns):
 
 class FormalIntentStatus(Base, AuditColumns):
     __tablename__ = "formal_intent_statuses"
+    __table_args__ = (
+        Index("uq_formal_current_key", "status_key", unique=True, sqlite_where=text("is_current = 1")),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
     status_key: Mapped[str] = mapped_column(String(500), index=True)
@@ -571,6 +586,9 @@ class FormalIntentStatus(Base, AuditColumns):
 
 class AdoptionStageState(Base, AuditColumns):
     __tablename__ = "adoption_stage_states"
+    __table_args__ = (
+        Index("uq_adoption_current_key", "status_key", unique=True, sqlite_where=text("is_current = 1")),
+    )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=new_id)
     status_key: Mapped[str] = mapped_column(String(500), index=True)

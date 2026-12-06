@@ -140,7 +140,8 @@ def probe_media_duration(path: Path) -> int | None:
                 str(path),
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -192,11 +193,8 @@ def pdf_is_scanned(path: Path, *, text_ratio: float = 0.005) -> bool | None:
     return (total_chars / total_bytes) < text_ratio
 
 
-_SRT_TIME_RE = re.compile(
+_SUBTITLE_TIME_RE = re.compile(
     r"(?:(\d+):)?(\d{2}):(\d{2})[,.](\d{1,3})"
-)
-_VTT_TIME_RE = re.compile(
-    r"(?:(\d+):)?(\d{2}):(\d{2})[.,](\d{1,3})"
 )
 
 
@@ -208,71 +206,49 @@ def _time_to_ms(match: re.Match[str]) -> int:
     return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
 
 
-def parse_srt(text: str) -> list[SubtitleSegment]:
+def _parse_subtitle_text(
+    text: str, *, vtt: bool, untimed_blocks: list[tuple[int, str]] | None = None,
+) -> list[SubtitleSegment]:
     segments: list[SubtitleSegment] = []
-    blocks = re.split(r"\n\s*\n", text.strip())
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if len(lines) < 2:
+    lines: list[str] = []
+    # A trailing blank line flushes the final block without losing its line number.
+    for line_no, line in enumerate([*text.splitlines(), ""], 1):
+        if line.strip():
+            lines.append(line)
             continue
-        time_line = next(
-            (line for line in lines if "-->" in line), None
-        )
-        if not time_line:
+        if not lines:
             continue
-        times = _SRT_TIME_RE.findall(time_line)
-        if len(times) < 2:
-            continue
-        start = _time_to_ms(_SRT_TIME_RE.search(time_line))
-        end_match = _SRT_TIME_RE.search(time_line, _SRT_TIME_RE.search(time_line).end())
-        if end_match is None:
-            continue
-        end = _time_to_ms(end_match)
-        content = " ".join(
-            line for line in lines if "-->" not in line and not line.isdigit()
-        ).strip()
-        if content:
-            segments.append(
-                SubtitleSegment(start_ms=start, end_ms=end, text=content)
-            )
+        timing = next((i for i, value in enumerate(lines) if "-->" in value), None)
+        matches = list(_SUBTITLE_TIME_RE.finditer(lines[timing])) if timing is not None else []
+        if len(matches) >= 2:
+            # Numbers following the timing line can be part of the actual speech.
+            content = " ".join(value.strip() for value in lines[timing + 1:]).strip()
+            if content:
+                segments.append(SubtitleSegment(_time_to_ms(matches[0]), _time_to_ms(matches[1]), content))
+        elif untimed_blocks is not None and not (vtt and lines[0].lstrip().startswith("WEBVTT")):
+            untimed_blocks.append((line_no - len(lines), "\n".join(lines)))
+        lines = []
     return segments
+
+
+def parse_srt(text: str) -> list[SubtitleSegment]:
+    return _parse_subtitle_text(text, vtt=False)
 
 
 def parse_vtt(text: str) -> list[SubtitleSegment]:
-    segments: list[SubtitleSegment] = []
-    blocks = re.split(r"\n\s*\n", text.strip())
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        time_line = next(
-            (line for line in lines if "-->" in line), None
-        )
-        if not time_line:
-            continue
-        matches = list(_VTT_TIME_RE.finditer(time_line))
-        if len(matches) < 2:
-            continue
-        start = _time_to_ms(matches[0])
-        end = _time_to_ms(matches[1])
-        content = " ".join(
-            line for line in lines if "-->" not in line
-        ).strip()
-        if content:
-            segments.append(
-                SubtitleSegment(start_ms=start, end_ms=end, text=content)
-            )
-    return segments
+    return _parse_subtitle_text(text, vtt=True)
 
 
-def parse_subtitle(path: Path) -> list[SubtitleSegment]:
-    """Parse SRT or VTT files into timed segments."""
-
+def parse_subtitle(
+    path: Path, *, text: str | None = None, untimed_blocks: list[tuple[int, str]] | None = None,
+) -> list[SubtitleSegment]:
+    """Parse timed cues and optionally collect uncued blocks with their original line numbers."""
     suffix = path.suffix.lower()
     if suffix not in {".srt", ".vtt"}:
         raise ValueError(f"不支持的字幕格式：{suffix}")
-    text = path.read_text(encoding="utf-8-sig", errors="replace")
-    if suffix == ".srt":
-        return parse_srt(text)
-    return parse_vtt(text)
+    if text is None:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    return _parse_subtitle_text(text, vtt=suffix == ".vtt", untimed_blocks=untimed_blocks)
 
 
 def extract_audio_track(
@@ -300,7 +276,8 @@ def extract_audio_track(
                 str(target),
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=1800,
             check=False,
         )
@@ -342,7 +319,8 @@ def slice_audio_segment(
                 str(target),
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=600,
             check=False,
         )
@@ -412,7 +390,8 @@ def extract_key_frames(
                 pattern,
             ],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=1800,
             check=False,
         )

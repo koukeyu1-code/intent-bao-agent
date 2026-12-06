@@ -173,10 +173,12 @@ def export_package_markdown(
     session: Session, package_id: str
 ) -> tuple[str, str]:
     observation_rows, formal_rows = _package_rows(session, package_id)
+    package = session.get(m.MeetingPackage, package_id)
     lines = [
         f"# 意向宝资料包导出：{package_id}",
         "",
-        "> 模拟数据或脱敏数据演示；正式结论均经过产品规划负责人确认。",
+        f"> 资料包数据属性：{package.data_scope if package else '来源未标注'}",
+        "> 正式结论均经过产品规划负责人确认。",
         "",
     ]
 

@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from . import models as m
 from .config import Settings
-from .taxonomy_excel import normalize_taxonomy_key
+from .taxonomy_excel import combined_display_spec, normalize_taxonomy_key
 
 
 TASK_STAGES = [
@@ -135,6 +135,7 @@ def _seed_platform_taxonomy(session: Session, tech_id: str) -> None:
     session.flush()
 
     for l2 in values[2]:
+        size_inch, resolution = combined_display_spec(l2.value) or (None, None)
         for l3 in values[3]:
             display_name = f"{l2.value} {l3.value}"
             # ID 用原始展示值构建（27QHD/240Hz 保持大写稳定），与
@@ -144,6 +145,8 @@ def _seed_platform_taxonomy(session: Session, tech_id: str) -> None:
                 id=f"platform-{tech_id}-{l2.value}-{l3.value}",
                 code=f"{tech_id}_{l2.value}_{l3.value}",
                 name=display_name,
+                size_inch=size_inch,
+                resolution=resolution,
                 product_series="演示平台",
                 active=True,
             )

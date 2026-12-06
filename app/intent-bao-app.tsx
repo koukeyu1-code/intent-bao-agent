@@ -74,6 +74,7 @@ import React, {
 import {
   API_BASE,
   ApiClientError,
+  WriteOutcomeUnknownError,
   analyzeMeetingPackage,
   cancelMeetingPackageAnalysis,
   confirmSpeakerIdentity,
@@ -91,9 +92,7 @@ import {
   updateIntentReviewDraft,
   updateIntentStatus,
   uploadMeetingMaterial,
-  type AnalyzeMeetingResult,
   type EvaluationReport,
-  type GoldenIntentRecord,
   type SpeakerSegmentDetail,
   type TaxonomyImportPreview,
 } from "./api-client";
@@ -101,8 +100,12 @@ import {
   ADOPTION_STAGE_ORDER,
   computeOverviewMetrics,
   groupFormalIntentsByScope,
+  intentBottlenecks,
   latestFormalStatus,
+  resolveEvidenceDecision,
+  type EvidenceSelection,
 } from "./intent-view-models";
+import { formatGoldenRecord, parseGoldenRecords } from "./evaluation-tsv";
 import ModelSettingsPage from "./model-settings-page";
 import { useAuth } from "./login-gate";
 import {
@@ -110,7 +113,12 @@ import {
   type PlatformContentRequest,
 } from "./platform-cascade-select";
 import {
+  activePlatformValues,
+  getActivePlatformLeaves,
   getPlatformCascadeModel,
+  getPlatformLevel,
+  defaultTechnologyId,
+  isActivePlatformStatus,
   matchesPlatformSelection,
   type PlatformCascadeSelection,
   type PlatformPathRecord,
@@ -122,6 +130,8 @@ import {
   assertIntentReadyForSave,
   intentConfirmationRisks,
   pendingUploadIds,
+  uploadProgressLabel,
+  latestRefresh,
   prepareIntentConfirmation,
   preparePlatformDraftForSave,
   prepareSpeakerIdentity,
@@ -154,8 +164,17 @@ const { Title, Paragraph } = Typography;
 const FUNCTION_ORDER = ["产品", "PM", "开发", "采购", "品质"];
 const ATTITUDE_LEVELS: AttitudeLevel[] = [5, 4, 3, 2, 1, null];
 type ReloadDataset = () => Promise<MvpDataset>;
+
+function showWriteError(error: unknown, operation: string) {
+  if (error instanceof WriteOutcomeUnknownError) {
+    message.warning(error.message, 6);
+  } else {
+    message.error(`${operation}：${error instanceof Error ? error.message : "本地API暂不可用"}`);
+  }
+}
+
 type NavigateTo = (key: ViewKey, packageId?: string) => void;
-type OpenEvidence = (id: string, statusKey?: string) => void;
+type OpenEvidence = (id: string, statusKey?: string, historyId?: string) => void;
 type NavigationItem = {
   key: ViewKey;
   icon: React.ReactNode;
@@ -169,6 +188,7 @@ type NavigationSection = {
 
 import {
   analysisOutcome,
+  analysisCompletionWarning,
   analysisRunStatusLabel,
   describeProcessingTask,
   hasUnalignedMaterials,
@@ -413,18 +433,18 @@ function ConfidenceMark({ value }: { value: number }) {
   );
 }
 
-function DataScopeBanner({ source }: { source: DataSourceMode }) {
+function DataScopeBanner({ source, label }: { source: DataSourceMode; label: string }) {
   const loading = source === "loading";
   return (
     <div className="data-scope-banner" role="status">
       <div className="data-scope-banner__main">
         <span className="simulation-flag">
-          {loading ? "数据加载中" : "模拟数据"}
+          {label}
         </span>
         <span>
           {loading
             ? "正在读取本地API；连接结果明确前不展示内置演示业务数据。"
-            : "当前页面用于验证产品流程与交互，不代表真实客户结论或模型准确率。"}
+            : label === "模拟数据" ? "当前资料包用于演示。" : "可在资料包和证据详情中查看数据属性。"}
         </span>
       </div>
       <Tooltip title={`接口地址：${API_BASE}`}>
@@ -532,15 +552,13 @@ function StatusTag({ value }: { value: string }) {
 function EvidenceDrawer({
   open,
   evidence,
-  intent,
-  formalIntent,
+  decision,
   history,
   onClose,
 }: {
   open: boolean;
   evidence?: Evidence;
-  intent?: IntentObservation;
-  formalIntent?: FormalIntentStatus;
+  decision?: IntentObservation | FormalIntentStatus | HistoryEvent;
   history: HistoryEvent[];
   onClose: () => void;
 }) {
@@ -553,7 +571,7 @@ function EvidenceDrawer({
         <div className="drawer-title">
           <FileSearchOutlined />
           <span>证据下钻</span>
-          <Tag color="cyan">模拟数据</Tag>
+          {evidence && <Tag color="cyan">{evidence.dataClass ?? "来源未标注"}</Tag>}
         </div>
       }
     >
@@ -607,40 +625,27 @@ function EvidenceDrawer({
 
           <div className="source-label source-label--ai">AI建议</div>
           <Paragraph className="ai-reason">{evidence.aiReason}</Paragraph>
-          {intent || formalIntent ? (
+          {decision ? (
             <div className="evidence-result-grid">
               <div>
                 <span>职能态度</span>
-                <AttitudeBadge
-                  value={formalIntent?.attitude ?? intent?.attitude ?? null}
-                  compact
-                />
+                <AttitudeBadge value={decision.attitude} compact />
               </div>
               <div>
                 <span>采用阶段</span>
-                <Tag
-                  color={
-                    adoptionStageColor[
-                      formalIntent?.adoptionStage ??
-                        intent?.adoptionStage ??
-                        "未明确／未进入"
-                    ]
-                  }
-                >
-                  {formalIntent?.adoptionStage ?? intent?.adoptionStage}
+                <Tag color={adoptionStageColor[decision.adoptionStage]}>
+                  {decision.adoptionStage}
                 </Tag>
               </div>
               <div>
                 <span>卡点</span>
-                <strong>{formalIntent?.blocker ?? intent?.blocker}</strong>
+                <strong>{decision.blocker ?? "未记录"}</strong>
               </div>
               <div>
                 <span>当前状态</span>
-                {formalIntent ? (
-                  <Tag color="success">正式状态 V{formalIntent.version}</Tag>
-                ) : intent ? (
-                  <StatusTag value={intent.status} />
-                ) : null}
+                {"status" in decision ? <StatusTag value={decision.status} /> : (
+                  <Tag color="success">{"intentId" in decision ? decision.version : `正式状态 V${decision.version}`}</Tag>
+                )}
               </div>
             </div>
           ) : null}
@@ -998,43 +1003,28 @@ function OverviewPage({
   );
 }
 
-function MeetingsPage({
-  meetings,
-  onNavigate,
-  source,
-  reloadDataset,
-}: {
-  meetings: MeetingPackage[];
-  onNavigate: NavigateTo;
-  source: DataSourceMode;
-  reloadDataset: ReloadDataset;
-}) {
-  const [createOpen, setCreateOpen] = useState(false);
-  const [detailId, setDetailId] = useState<string>();
-  const detail = meetings.find((item) => item.id === detailId);
-  const setDetail = (meeting?: MeetingPackage) => setDetailId(meeting?.id);
-  const [fileList, setFileList] = useState<UploadFile[]>([]);
-  const [uploadStatuses, setUploadStatuses] = useState<
-    Record<string, UploadState>
-  >({});
-  const [createdPackageId, setCreatedPackageId] = useState<string>();
-  // 同一创建弹窗会话的幂等键：超时重试复用，服务端去重防重复建包。
-  const [createRequestId, setCreateRequestId] = useState<string>();
-  const [submitting, setSubmitting] = useState(false);
-  const [submitStage, setSubmitStage] = useState("");
-  const [analysisBusyId, setAnalysisBusyId] = useState<string>();
-  const [stopBusyId, setStopBusyId] = useState<string>();
-  const [supplementBusyId, setSupplementBusyId] = useState<string>();
-  const [form] = Form.useForm();
+function useAnalysisMonitor(meetings: MeetingPackage[], reloadDataset: ReloadDataset) {
   const watchingRef = useRef(new Map<string, { meetingId: string; controller: AbortController }>());
+  const notifiedRuns = useRef(new Set<string>());
+  const pendingReads = useRef(new Map<string, ReturnType<typeof loadPackageTasks>>());
+  const readTasks = useCallback((meetingId: string) => {
+    const current = pendingReads.current.get(meetingId);
+    if (current) return current;
+    const reading = loadPackageTasks(meetingId).finally(() => pendingReads.current.delete(meetingId));
+    pendingReads.current.set(meetingId, reading);
+    return reading;
+  }, []);
   const [watchingCount, setWatchingCount] = useState(0);
   const [taskSnapshots, setTaskSnapshots] = useState<Record<string, ProcessingTask[]>>({});
   const [pollingErrors, setPollingErrors] = useState<Record<string, string | undefined>>({});
   const [refreshError, setRefreshError] = useState<string>();
 
+  const mounted = useRef(true);
   useEffect(() => {
+    mounted.current = true;
     const watchers = watchingRef.current;
     return () => {
+      mounted.current = false;
       for (const { controller } of watchers.values()) controller.abort();
       watchers.clear();
     };
@@ -1042,7 +1032,7 @@ function MeetingsPage({
 
   const watchAnalysis = useCallback(
     async (meetingId: string, runId: string) => {
-      if (watchingRef.current.has(runId)) return;
+      if (!mounted.current || watchingRef.current.has(runId) || notifiedRuns.current.has(runId)) return;
       const controller = new AbortController();
       watchingRef.current.set(runId, { meetingId, controller });
       setWatchingCount(watchingRef.current.size);
@@ -1050,31 +1040,31 @@ function MeetingsPage({
         const outcome = await watchAnalysisRun({
           runId,
           signal: controller.signal,
-          load: () => loadPackageTasks(meetingId),
+          load: () => readTasks(meetingId),
           onTasks: (items) => setTaskSnapshots((current) => ({ ...current, [meetingId]: items })),
           onConnectionError: (reason) => setPollingErrors((current) => ({ ...current, [meetingId]: reason })),
         });
         if (!outcome || controller.signal.aborted) return;
-        await reloadDataset().then(() => setRefreshError(undefined)).catch((error) => {
-          setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
-        });
-        if (controller.signal.aborted) return;
+        notifiedRuns.current.add(runId);
         if (outcome.status === "cancelled") {
           message.warning(`分析任务已取消。任务：${runId}`, 5);
         } else if (outcome.status === "failed") {
           const failed = outcome.tasks.find((item) => item.status === "处理失败");
           message.error(`分析处理失败。阶段：${failed?.stage}；原因：${failed?.errorMessage || "请查看资料包详情"}`, 6);
-        } else if (outcome.tasks.some(hasUnalignedMaterials)) {
-          message.warning(`分析已完成，有未对齐项。已保留成功结果，请在资料包详情查看未对齐原因。任务：${runId}`, 6);
         } else {
-          message.success(`分析已完成，结果已更新。任务：${runId}；资料包：${meetingId}`, 5);
+          const warning = analysisCompletionWarning(outcome.tasks);
+          if (warning) message.warning(`分析已完成，${warning}。任务：${runId}`, 6);
+          else message.success(`分析已完成。任务：${runId}；资料包：${meetingId}`, 5);
         }
+        await reloadDataset().then(() => setRefreshError(undefined)).catch((error) => {
+          setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
+        });
       } finally {
         watchingRef.current.delete(runId);
         if (!controller.signal.aborted) setWatchingCount(watchingRef.current.size);
       }
     },
-    [reloadDataset],
+    [readTasks, reloadDataset],
   );
 
   useEffect(() => {
@@ -1094,25 +1084,68 @@ function MeetingsPage({
     let alive = true;
     for (const meeting of meetings.filter((item) => item.status === "分析中")) {
       if ([...watchingRef.current.values()].some((watcher) => watcher.meetingId === meeting.id)) continue;
-      void loadPackageTasks(meeting.id).then(({ items }) => {
+      void readTasks(meeting.id).then(({ items }) => {
         if (!alive) return;
         setTaskSnapshots((current) => ({ ...current, [meeting.id]: items }));
         const tasks = selectAnalysisRunTasks(items);
-        if (tasks.length && !analysisOutcome(tasks)) void watchAnalysis(meeting.id, tasks[0].analysisRunId);
+        if (tasks.length) void watchAnalysis(meeting.id, tasks[0].analysisRunId);
       }).catch((error) => {
         if (alive) setPollingErrors((current) => ({ ...current, [meeting.id]: error instanceof Error ? error.message : "无法读取分析状态" }));
       });
     }
     return () => { alive = false; };
-  }, [meetings, watchAnalysis]);
+  }, [meetings, readTasks, watchAnalysis]);
 
+  return { watchAnalysis, readTasks, taskSnapshots, setTaskSnapshots, pollingErrors, setPollingErrors, refreshError, setRefreshError };
+}
+
+function MeetingsPage({
+  meetings,
+  analysisMonitor,
+  dictionaries,
+  packageProjects,
+  onNavigate,
+  source,
+  reloadDataset,
+}: {
+  meetings: MeetingPackage[];
+  dictionaries: DictionaryCollection;
+  packageProjects: NonNullable<MvpDataset["packageProjects"]>;
+  analysisMonitor: ReturnType<typeof useAnalysisMonitor>;
+  onNavigate: NavigateTo;
+  source: DataSourceMode;
+  reloadDataset: ReloadDataset;
+}) {
+  const [createOpen, setCreateOpen] = useState(false);
+  const [detailId, setDetailId] = useState<string>();
+  const detail = meetings.find((item) => item.id === detailId);
+  const setDetail = (meeting?: MeetingPackage) => setDetailId(meeting?.id);
+  const [fileList, setFileList] = useState<UploadFile[]>([]);
+  const [uploadStatuses, setUploadStatuses] = useState<
+    Record<string, UploadState>
+  >({});
+  const [createdPackageId, setCreatedPackageId] = useState<string>();
+  // 同一创建弹窗会话的幂等键：超时重试复用，服务端去重防重复建包。
+  const [createRequestId, setCreateRequestId] = useState<string>();
+  const [createUncertain, setCreateUncertain] = useState(false);
+  const createInFlight = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
+  const packageDetailsLocked = submitting || createUncertain || Boolean(createdPackageId);
+  const [submitStage, setSubmitStage] = useState("");
+  const [analysisBusyId, setAnalysisBusyId] = useState<string>();
+  const [stopBusyId, setStopBusyId] = useState<string>();
+  const [supplementBusyId, setSupplementBusyId] = useState<string>();
+  const [supplementPercent, setSupplementPercent] = useState<number>();
+  const [uploadPercent, setUploadPercent] = useState<Record<string, number | undefined>>({});
+  const [form] = Form.useForm();
+  const { watchAnalysis, readTasks, taskSnapshots, setTaskSnapshots, pollingErrors, setPollingErrors, refreshError, setRefreshError } = analysisMonitor;
   useEffect(() => {
     if (!detailId) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
       try {
-        const { items } = await loadPackageTasks(detailId);
+        const { items } = await readTasks(detailId);
         if (!alive) return;
         setTaskSnapshots((current) => ({ ...current, [detailId]: items }));
         setPollingErrors((current) => ({ ...current, [detailId]: undefined }));
@@ -1127,7 +1160,7 @@ function MeetingsPage({
       alive = false;
       clearTimeout(timer);
     };
-  }, [detailId]);
+  }, [detailId, readTasks, setPollingErrors, setTaskSnapshots]);
 
   const liveRunTasks = detailId ? selectAnalysisRunTasks(taskSnapshots[detailId] ?? []) : [];
 
@@ -1135,13 +1168,16 @@ function MeetingsPage({
     setCreateOpen(false);
     setCreatedPackageId(undefined);
     setCreateRequestId(undefined);
+    setCreateUncertain(false);
     setFileList([]);
     setUploadStatuses({});
+    setUploadPercent({});
     setSubmitStage("");
     form.resetFields();
   };
 
   const handleCreate = async (values: {
+    projectId: string;
     title: string;
     customer: string;
     date: string;
@@ -1151,10 +1187,12 @@ function MeetingsPage({
     attendeeOrganization?: string;
     attendeeFunction?: string;
   }) => {
+    if (createInFlight.current) return;
     if (!fileList.length) {
       message.error("请至少选择一份会议材料后再创建资料包");
       return;
     }
+    createInFlight.current = true;
     setSubmitting(true);
     let createdId = createdPackageId ?? "";
     try {
@@ -1190,7 +1228,10 @@ function MeetingsPage({
         }));
         setSubmitStage(`正在上传待处理材料 ${index + 1}/${pendingFiles.length}…`);
         try {
-          await uploadMeetingMaterial(createdId, selected as File);
+          setUploadPercent((current) => ({ ...current, [currentFile.uid]: undefined }));
+          await uploadMeetingMaterial(createdId, selected as File, (percent) => {
+            setUploadPercent((current) => ({ ...current, [currentFile.uid]: percent }));
+          });
           setUploadStatuses((current) => ({
             ...current,
             [currentFile.uid]: "已上传",
@@ -1206,26 +1247,29 @@ function MeetingsPage({
 
       setSubmitStage("分析任务已进入后台队列，正在处理…");
       const analysis = await analyzeMeetingPackage(createdId);
-      setSubmitting(false);
-      setSubmitStage("");
       resetCreateDialog();
-      await reloadDataset();
       message.success(
         `分析任务已进入后台队列，完成后会自动提示。资料包编号：${createdId}`,
         4,
       );
       void watchAnalysis(createdId, analysis.analysis_run.id);
+      void reloadDataset().catch((error) => {
+        setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
+      });
     } catch (error) {
-      await reloadDataset().catch(() => undefined);
       const reason =
         error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(
-        createdId
-          ? `资料包 ${createdId} 已创建，但后续处理未完成：${reason}`
-          : `创建失败：${reason}。请先启动本地服务后重试`,
-        6,
-      );
+      if (error instanceof WriteOutcomeUnknownError) {
+        if (!createdId) setCreateUncertain(true);
+        message.warning(createdId ? `资料包 ${createdId} 已创建。${reason}` : reason, 6);
+      } else {
+        message.error(createdId ? `资料包 ${createdId} 已创建，后续处理遇到错误：${reason}` : reason, 6);
+      }
+      void reloadDataset().catch((refreshError) => {
+        setRefreshError(refreshError instanceof Error ? refreshError.message : "列表刷新失败");
+      });
     } finally {
+      createInFlight.current = false;
       setSubmitting(false);
       setSubmitStage("");
     }
@@ -1371,7 +1415,7 @@ function MeetingsPage({
                     : "default"
             }
           >
-            {status}
+            {status === "上传中" ? uploadProgressLabel(uploadPercent[file.uid]) : status}
           </Tag>
           <Button
             type="text"
@@ -1391,7 +1435,6 @@ function MeetingsPage({
     try {
       const result = await analyzeMeetingPackage(meetingId, true);
       setDetail(undefined);
-      await reloadDataset();
       message.success(
         result.cancelled_runs
           ? `已停止 ${result.cancelled_runs} 个进行中的分析任务，新分析已进入后台队列`
@@ -1399,10 +1442,11 @@ function MeetingsPage({
         4,
       );
       void watchAnalysis(meetingId, result.analysis_run.id);
+      void reloadDataset().catch((error) => {
+        setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
+      });
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`分析任务启动失败：${reason}`);
+      showWriteError(error, "启动分析任务");
     } finally {
       setAnalysisBusyId(undefined);
     }
@@ -1420,9 +1464,7 @@ function MeetingsPage({
         message.info("当前没有排队或运行中的分析任务");
       }
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`停止分析失败：${reason}`);
+      showWriteError(error, "停止分析");
     } finally {
       setStopBusyId(undefined);
     }
@@ -1430,15 +1472,15 @@ function MeetingsPage({
 
   const supplementMaterial = async (meetingId: string, file: File) => {
     setSupplementBusyId(meetingId);
+    setSupplementPercent(undefined);
     try {
-      await uploadMeetingMaterial(meetingId, file);
-      const refreshed = await reloadDataset();
-      setDetail(refreshed.meetings.find((item) => item.id === meetingId));
+      await uploadMeetingMaterial(meetingId, file, setSupplementPercent);
       message.success(`${file.name} 已补充到资料包`);
+      await reloadDataset().catch((error) => {
+        setRefreshError(error instanceof Error ? error.message : "材料列表刷新失败");
+      });
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`补充材料失败：${reason}`);
+      showWriteError(error, "补充会议材料");
     } finally {
       setSupplementBusyId(undefined);
     }
@@ -1552,7 +1594,7 @@ function MeetingsPage({
             ? submitStage
             : createdPackageId
               ? "继续上传并处理"
-              : "创建并处理资料包"
+              : createUncertain ? "核对创建结果并继续" : "创建并处理资料包"
         }
         cancelText="取消"
         width={680}
@@ -1568,7 +1610,7 @@ function MeetingsPage({
         <Form
           form={form}
           layout="vertical"
-          initialValues={{ dataClass: "模拟数据", date: todayForDateInput() }}
+          initialValues={{ dataClass: "模拟数据", date: todayForDateInput(), projectId: packageProjects.length === 1 ? packageProjects[0].id : undefined }}
           onFinish={(values) => void handleCreate(values)}
         >
           <div className="form-grid">
@@ -1578,9 +1620,12 @@ function MeetingsPage({
               rules={[{ required: true, message: "请输入会议名称" }]}
             >
               <Input
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 placeholder="例如：客户A 27英寸新技术规划交流"
               />
+            </Form.Item>
+            <Form.Item name="projectId" label="所属项目" rules={[{ required: true, message: "请选择所属项目" }]}>
+              <Select disabled={packageDetailsLocked} options={packageProjects.map((item) => ({ value: item.id, label: item.name }))} />
             </Form.Item>
             <Form.Item
               name="customer"
@@ -1588,10 +1633,8 @@ function MeetingsPage({
               rules={[{ required: true, message: "请选择客户" }]}
             >
               <Select
-                disabled={Boolean(createdPackageId)}
-                options={["客户A", "客户B", "客户C", "客户D", "客户E"].map(
-                  (item) => ({ value: item, label: item }),
-                )}
+                disabled={packageDetailsLocked}
+                options={dictionaries.customers.filter((item) => item.status === "启用").map((item) => ({ value: item.id, label: item.name }))}
               />
             </Form.Item>
             <Form.Item
@@ -1599,7 +1642,7 @@ function MeetingsPage({
               label="会议日期"
               rules={[{ required: true }]}
             >
-              <Input disabled={Boolean(createdPackageId)} type="date" />
+              <Input disabled={packageDetailsLocked} type="date" />
             </Form.Item>
             <Form.Item
               name="dataClass"
@@ -1607,7 +1650,7 @@ function MeetingsPage({
               rules={[{ required: true }]}
             >
               <Select
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 options={[
                   "模拟数据",
                   "授权脱敏数据",
@@ -1625,31 +1668,28 @@ function MeetingsPage({
           <div className="form-grid">
             <Form.Item name="attendeeName" label="姓名／脱敏称呼">
               <Input
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 placeholder="例如：赵总"
               />
             </Form.Item>
             <Form.Item name="attendeeRole" label="角色／职务">
               <Input
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 placeholder="例如：产品规划负责人"
               />
             </Form.Item>
             <Form.Item name="attendeeOrganization" label="组织">
               <Input
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 placeholder="例如：客户A 产品中心"
               />
             </Form.Item>
             <Form.Item name="attendeeFunction" label="客户职能">
               <Select
                 allowClear
-                disabled={Boolean(createdPackageId)}
+                disabled={packageDetailsLocked}
                 placeholder="请选择"
-                options={FUNCTION_ORDER.map((value) => ({
-                  value,
-                  label: value,
-                }))}
+                options={dictionaries.functions.filter((item) => item.status === "启用").map((item) => ({ value: item.id, label: item.name }))}
               />
             </Form.Item>
           </div>
@@ -1670,7 +1710,9 @@ function MeetingsPage({
             <SafetyCertificateOutlined />
             {createdPackageId
               ? `资料包 ${createdPackageId} 已创建；再次提交只重试失败或待上传材料，不会重复建包。`
-              : `当前为${source === "api" ? "本地API连接" : "前端演示"}模式。企业真实敏感数据只能在本地或企业内网处理。`}
+              : createUncertain
+                ? "创建结果待核对。点击“核对创建结果并继续”可使用原请求编号获取资料包并继续上传。"
+                : `当前为${source === "api" ? "本地API连接" : "前端演示"}模式。企业真实敏感数据只能在本地或企业内网处理。`}
           </div>
         </Form>
       </Modal>
@@ -1845,7 +1887,7 @@ function MeetingsPage({
                   icon={<CloudUploadOutlined />}
                   loading={supplementBusyId === detail.id}
                 >
-                  补充会议材料
+                  {supplementBusyId === detail.id ? uploadProgressLabel(supplementPercent) : "补充会议材料"}
                 </Button>
               </Upload>
               <Button
@@ -1911,7 +1953,7 @@ function SpeakersPage({
   speakers,
   meetings,
   meetingId,
-  setSpeakers,
+  functions,
   onNavigate,
   onMeetingChange,
   reloadDataset,
@@ -1919,7 +1961,7 @@ function SpeakersPage({
   speakers: SpeakerSegment[];
   meetings: MeetingPackage[];
   meetingId?: string;
-  setSpeakers: React.Dispatch<React.SetStateAction<SpeakerSegment[]>>;
+  functions: DictionaryCollection["functions"];
   onNavigate: NavigateTo;
   onMeetingChange: (packageId: string) => void;
   reloadDataset: ReloadDataset;
@@ -1937,59 +1979,62 @@ function SpeakersPage({
   );
   const [activeSpeakerId, setActiveSpeakerId] = useState<string>();
   const [confirmBusyId, setConfirmBusyId] = useState<string>();
-  const [reviewedSpeakerIds, setReviewedSpeakerIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const activeSpeaker =
+  const [drafts, setDrafts] = useState<Record<string, Partial<Pick<SpeakerSegment, "alias" | "role" | "organization" | "functionName">>>>({});
+  const [reviewedSpeakerIds, setReviewedSpeakerIds] = useState(() => new Map<string, number>());
+  const persistedSpeaker =
     scopedSpeakers.find((item) => item.id === activeSpeakerId) ??
     scopedSpeakers.find((item) => !item.confirmed) ??
     scopedSpeakers[0];
+  const activeSpeaker = persistedSpeaker && !persistedSpeaker.confirmed
+    ? { ...persistedSpeaker, ...drafts[persistedSpeaker.id] }
+    : persistedSpeaker;
   const activeMeeting = meetings.find((meeting) => meeting.id === meetingId);
 
   const updateField = (
     id: string,
-    field: keyof SpeakerSegment,
+    field: "alias" | "role" | "organization" | "functionName",
     value: string,
   ) => {
     setReviewedSpeakerIds((current) => {
       if (!current.has(id)) return current;
-      const next = new Set(current);
+      const next = new Map(current);
       next.delete(id);
       return next;
     });
-    setSpeakers((current) =>
-      current.map((item) => (item.id === id ? { ...item, [field]: value } : item)),
-    );
+    setDrafts((current) => ({ ...current, [id]: { ...current[id], [field]: value } }));
   };
 
   const confirmIdentity = async (speaker: SpeakerSegment) => {
     if (confirmBusyId) return;
     try {
-      if (!reviewedSpeakerIds.has(speaker.id)) {
+      if (reviewedSpeakerIds.get(speaker.id) !== speaker.version) {
         throw new Error("请先勾选已核对参会名单、称呼与发言内容");
       }
-      const identity = prepareSpeakerIdentity({
-        alias: speaker.alias,
-        role: speaker.role,
-        organization: speaker.organization,
-        functionName: speaker.functionName,
-      });
+      const selectedFunction = functions.find((item) => item.status === "启用" && item.name === speaker.functionName);
+      if (!selectedFunction) throw new Error("请选择已启用的客户职能");
+      const identity = {
+        ...prepareSpeakerIdentity(speaker),
+        functionId: selectedFunction.id,
+      };
       if (!Number.isInteger(speaker.version) || speaker.version < 1) {
         throw new Error("说话人版本无效，请刷新后重试");
       }
       setConfirmBusyId(speaker.id);
       await confirmSpeakerIdentity(speaker.id, speaker.version, identity);
+      setDrafts((current) => {
+        const next = { ...current };
+        delete next[speaker.id];
+        return next;
+      });
       await reloadDataset();
       setReviewedSpeakerIds((current) => {
-        const next = new Set(current);
+        const next = new Map(current);
         next.delete(speaker.id);
         return next;
       });
       message.success(`${speaker.speakerCode} 身份已确认`);
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`身份确认失败：${reason}。页面未伪造确认结果`);
+      showWriteError(error, "确认说话人身份");
     } finally {
       setConfirmBusyId(undefined);
     }
@@ -2037,9 +2082,7 @@ function SpeakersPage({
       await reloadDataset();
       message.success("说话人已合并到当前片段");
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`合并失败：${reason}`);
+      showWriteError(error, "合并说话人");
     } finally {
       setSpeakerBusyId(undefined);
     }
@@ -2076,9 +2119,7 @@ function SpeakersPage({
       await reloadDataset();
       message.success("所选片段已拆分为新的说话人");
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`拆分失败：${reason}`);
+      showWriteError(error, "拆分说话人");
     } finally {
       setSpeakerBusyId(undefined);
     }
@@ -2291,18 +2332,18 @@ function SpeakersPage({
                     onChange={(value) =>
                       updateField(activeSpeaker.id, "functionName", value)
                     }
-                    options={FUNCTION_ORDER.map((value) => ({ value, label: value }))}
+                    options={functions.filter((item) => item.status === "启用").map((item) => ({ value: item.name, label: item.name }))}
                   />
                 </label>
               </div>
               <Checkbox
                 className="identity-checkbox"
-                checked={reviewedSpeakerIds.has(activeSpeaker.id)}
+                checked={(reviewedSpeakerIds.get(activeSpeaker.id) === activeSpeaker.version)}
                 disabled={activeSpeaker.confirmed || confirmBusyId === activeSpeaker.id}
                 onChange={(event) => {
                   setReviewedSpeakerIds((current) => {
-                    const next = new Set(current);
-                    if (event.target.checked) next.add(activeSpeaker.id);
+                    const next = new Map(current);
+                    if (event.target.checked) next.set(activeSpeaker.id, activeSpeaker.version);
                     else next.delete(activeSpeaker.id);
                     return next;
                   });
@@ -2319,7 +2360,7 @@ function SpeakersPage({
                 disabled={
                   activeSpeaker.confirmed ||
                   Boolean(confirmBusyId) ||
-                  !reviewedSpeakerIds.has(activeSpeaker.id)
+                  !(reviewedSpeakerIds.get(activeSpeaker.id) === activeSpeaker.version)
                 }
                 onClick={() => void confirmIdentity(activeSpeaker)}
               >
@@ -2423,56 +2464,27 @@ function EvaluationPage({
             dictionaries.functions.find(
               (entry) => entry.name === item.functionName,
             )?.id ?? "";
-          return [
-            quote,
-            item.technologyId ?? "",
-            functionId,
-            item.attitude ?? "",
-            item.adoptionStage ?? "",
-          ].join("\t");
+          return formatGoldenRecord({ quote, technology_id: item.technologyId, function_id: functionId,
+            attitude_level: item.attitude, adoption_stage: item.adoptionStage });
         })
         .join("\n"),
     );
   };
 
-  const parseGolden = (): GoldenIntentRecord[] => {
-    const records: GoldenIntentRecord[] = [];
-    for (const line of goldenText.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const [quote, technologyId = "", functionId = "", attitudeRaw = "", stage = ""] =
-        trimmed.split("\t");
-      const parsedAttitude = Number(attitudeRaw);
-      records.push({
-        quote,
-        technology_id: technologyId || null,
-        function_id: functionId || null,
-        attitude_level:
-          attitudeRaw !== "" && Number.isFinite(parsedAttitude)
-            ? parsedAttitude
-            : null,
-        adoption_stage: stage || null,
-      });
-    }
-    return records;
-  };
-
   const handleRun = async () => {
     if (!selectedMeetingId) return;
-    const golden = parseGolden();
-    if (!golden.length) {
-      message.warning("请先填写至少一条金标准记录");
-      return;
-    }
-    setBusy(true);
     try {
+      const golden = parseGoldenRecords(goldenText);
+      if (!golden.length) {
+        message.warning("请先填写至少一条金标准记录");
+        return;
+      }
+      setBusy(true);
       const result = await runEvaluation(selectedMeetingId, golden);
       setReport(result.evaluation);
       message.success("评测完成");
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`评测失败：${reason}`);
+      showWriteError(error, "运行评测");
     } finally {
       setBusy(false);
     }
@@ -2511,7 +2523,7 @@ function EvaluationPage({
       <div className="evaluation-grid">
         <Card className="content-card" title="金标准输入">
           <Paragraph type="secondary">
-            每行一条记录，字段用 Tab 分隔：原文引用、技术ID、职能ID（可空）、态度档位（1–5，空表示未知）、采用阶段（可空）。
+            每行一条记录，字段用 Tab 分隔：原文引用、技术ID、职能ID（可空）、态度档位（1–5，空表示未知）、采用阶段（可空）。原文中含 Tab 或换行时，请用双引号括起；原文中的双引号写成两个双引号。
           </Paragraph>
           <Button
             size="small"
@@ -2653,6 +2665,10 @@ function InsightsPage({
     useState<PlatformContentRequest>();
   const [newPlatformValue, setNewPlatformValue] = useState("");
   const [newPlatformLevel3Id, setNewPlatformLevel3Id] = useState<string>();
+  const proposalTechnology = taxonomy.technologies.find(
+    (item) => item.id === newPlatformRequest?.technology.id,
+  );
+  const proposalLevel3Values = activePlatformValues(getPlatformLevel(proposalTechnology, 3));
   const platformDraftSummary = useMemo(() => {
     const technology = taxonomy.technologies.find(
       (item) => item.id === platformDraft.technologyId,
@@ -2759,8 +2775,11 @@ function InsightsPage({
         );
         const { failedCount: failedWrites, successCount } =
           summarizeSettledWrites(persistenceResults);
-        if (manualReview && successCount) setReviewing(undefined);
-        if (manualReview && failedWrites) {
+        const unknownWrites = persistenceResults.filter(
+          (result) => result.status === "rejected" && result.reason instanceof WriteOutcomeUnknownError,
+        ).length;
+        if (manualReview && (successCount || unknownWrites)) setReviewing(undefined);
+        if (manualReview && failedWrites && !unknownWrites) {
           const failed = persistenceResults.find((result) => result.status === "rejected");
           setReviewError(
             failed?.status === "rejected" && failed.reason instanceof Error
@@ -2768,8 +2787,15 @@ function InsightsPage({
               : "确认未写入，请核对最新数据后重试",
           );
         }
-        await reloadDataset();
+        if (unknownWrites) {
+          const outcomes = [`${unknownWrites} 条操作结果未知，请核对刷新后的意向状态`];
+          if (successCount) outcomes.push(`${successCount} 条已写入`);
+          if (failedWrites > unknownWrites) outcomes.push(`${failedWrites - unknownWrites} 条返回错误`);
+          message.warning(outcomes.join("。"), 6);
+        }
         setSelectedRowKeys([]);
+        await reloadDataset();
+        if (unknownWrites) return;
         const actionMessage =
           action === "confirm"
             ? `已确认 ${successCount} 条意向`
@@ -2842,9 +2868,7 @@ function InsightsPage({
           : "修改已写入服务端并校验，等待正式确认",
       );
     } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      message.error(`修改失败：${reason}。页面未伪造保存结果`);
+      showWriteError(error, "保存意向修改");
     } finally {
       setSavingEdit(false);
     }
@@ -2891,26 +2915,17 @@ function InsightsPage({
       message.error("请输入要新增的平台内容");
       return;
     }
-    if (newPlatformRequest.menu.level === 2) {
-      if (!newPlatformLevel3Id) {
-        message.error("新增二级内容时，需要选择一个现有三级内容形成当前平台");
-        return;
-      }
-      setPlatformDraft({
+    try {
+      const path = newPlatformRequest.menu.level === 2
+        ? { level2NewValue: value, level3ValueId: newPlatformLevel3Id }
+        : { level2ValueId: newPlatformRequest.parentLevel2ValueId, level3NewValue: value };
+      setPlatformDraft(preparePlatformDraftForSave(taxonomy, {
         technologyId: newPlatformRequest.technology.id,
-        level2NewValue: value,
-        level3ValueId: newPlatformLevel3Id,
-      });
-    } else {
-      if (!newPlatformRequest.parentLevel2ValueId) {
-        message.error("请先选择二级平台内容");
-        return;
-      }
-      setPlatformDraft({
-        technologyId: newPlatformRequest.technology.id,
-        level2ValueId: newPlatformRequest.parentLevel2ValueId,
-        level3NewValue: value,
-      });
+        ...path,
+      }));
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : "平台路径无效");
+      return;
     }
     setPlatformDraftDirty(true);
     setNewPlatformRequest(undefined);
@@ -3257,11 +3272,14 @@ function InsightsPage({
             </label>
             <label>
               当前卡点
-              <Input.TextArea
-                rows={3}
-                value={editing.blocker}
-                onChange={(event) =>
-                  setEditing({ ...editing, blocker: event.target.value })
+              <Select
+                mode="tags"
+                open={false}
+                placeholder="每输入一个卡点后按回车"
+                maxCount={20}
+                value={intentBottlenecks(editing)}
+                onChange={(values: string[]) =>
+                  setEditing({ ...editing, bottlenecks: values, blocker: values.join("、") })
                 }
               />
             </label>
@@ -3301,15 +3319,10 @@ function InsightsPage({
               <label>
                 当前意向对应的三级内容
                 <Select
-                  value={newPlatformLevel3Id}
+                  value={proposalLevel3Values.find((item) => item.id === newPlatformLevel3Id)?.id}
                   onChange={setNewPlatformLevel3Id}
                   placeholder="请选择现有三级内容"
-                  options={
-                    newPlatformRequest.technology.levels
-                      .find((item) => item.level === 3)
-                      ?.values.filter((item) => item.status !== "inactive")
-                      .map((item) => ({ value: item.id, label: item.name })) ?? []
-                  }
+                  options={proposalLevel3Values.map((item) => ({ value: item.id, label: item.name }))}
                 />
               </label>
             ) : null}
@@ -3342,8 +3355,7 @@ function TechnologyPage({
   const [platformSelection, setPlatformSelection] =
     useState<PlatformCascadeSelection>(() => ({
       technologyId:
-        taxonomy.technologies.find((item) => item.name === "Mini LED")?.id ??
-        taxonomy.technologies[0]?.id,
+        defaultTechnologyId(taxonomy),
     }));
   const cascadeModel = useMemo(
     () => getPlatformCascadeModel(taxonomy, platformSelection),
@@ -3624,8 +3636,7 @@ function CompetitionPage({
   const [platformSelection, setPlatformSelection] =
     useState<PlatformCascadeSelection>(() => ({
       technologyId:
-        taxonomy.technologies.find((item) => item.name === "Mini LED")?.id ??
-        taxonomy.technologies[0]?.id,
+        defaultTechnologyId(taxonomy),
     }));
   const cascadeModel = useMemo(
     () => getPlatformCascadeModel(taxonomy, platformSelection),
@@ -4268,7 +4279,7 @@ function HistoryPage({
         item.evidenceId ? (
           <Button
             type="link"
-            onClick={() => onEvidence(item.evidenceId, item.intentId)}
+            onClick={() => onEvidence(item.evidenceId, item.intentId, item.id)}
           >
             下钻
           </Button>
@@ -4338,7 +4349,7 @@ function HistoryPage({
                 <button
                   type="button"
                   className="history-timeline-item"
-                  onClick={() => onEvidence(item.evidenceId, item.intentId)}
+                  onClick={() => onEvidence(item.evidenceId, item.intentId, item.id)}
                 >
                   {content}
                 </button>
@@ -4689,7 +4700,7 @@ function DictionaryPage({
         </div>
         {activeKey === "platforms" ? (
           <div className="taxonomy-schema-grid">
-            {taxonomy.technologies.map((technology) => {
+            {taxonomy.technologies.filter((item) => isActivePlatformStatus(item.status)).map((technology) => {
               const level2 = technology.levels.find(
                 (item) => item.level === 2,
               );
@@ -4701,7 +4712,7 @@ function DictionaryPage({
                   <div className="taxonomy-schema-grid__head">
                     <strong>{technology.name}</strong>
                     <Tag color={level2 && level3 ? "blue" : "default"}>
-                      {technology.leaves?.length ?? 0} 个具体平台
+                      {getActivePlatformLeaves(technology).length} 个具体平台
                     </Tag>
                   </div>
                   {level2 && level3 ? (
@@ -4709,7 +4720,7 @@ function DictionaryPage({
                       <div>
                         <span>二级 · {level2.name}</span>
                         <Space wrap size={[4, 4]}>
-                          {level2.values.map((value) => (
+                          {activePlatformValues(level2).map((value) => (
                             <Tag key={value.id}>{value.name}</Tag>
                           ))}
                         </Space>
@@ -4717,7 +4728,7 @@ function DictionaryPage({
                       <div>
                         <span>三级 · {level3.name}</span>
                         <Space wrap size={[4, 4]}>
-                          {level3.values.map((value) => (
+                          {activePlatformValues(level3).map((value) => (
                             <Tag key={value.id}>{value.name}</Tag>
                           ))}
                         </Space>
@@ -4902,12 +4913,12 @@ function IntentBaoShell() {
   const [dataset, setDataset] = useState<MvpDataset | null>(null);
   const [source, setSource] = useState<DataSourceMode>("loading");
   const [loadError, setLoadError] = useState("");
-  const [evidenceId, setEvidenceId] = useState<string | undefined>();
-  const [evidenceStatusKey, setEvidenceStatusKey] = useState<
-    string | undefined
-  >();
+  const [evidenceSelection, setEvidenceSelection] = useState<EvidenceSelection>();
   const [activePackageId, setActivePackageId] = useState<string>();
 
+  const scopes = [...new Set(dataset?.meetings.map((item) => item.dataClass))].sort();
+  const scopeLabel = source === "loading" ? "数据加载中" : scopes.length > 1
+    ? `混合数据（${scopes.join("、")}）` : scopes[0] ?? "暂无资料";
   const currentView = resolveAuthorizedView(user.role, activeView);
   const visibleNavigationSections = navigationSections
     .map((section) => ({
@@ -4933,52 +4944,27 @@ function IntentBaoShell() {
     [user.role],
   );
 
-  const openEvidence = useCallback<OpenEvidence>((id, statusKey) => {
-    if (!id) return;
-    setEvidenceId(id);
-    setEvidenceStatusKey(statusKey);
+  const openEvidence = useCallback<OpenEvidence>((evidenceId, statusKey, historyId) => {
+    if (evidenceId) setEvidenceSelection({ evidenceId, statusKey, historyId });
   }, []);
 
-  const reloadDataset = useCallback(async () => {
-    const data = await loadBootstrapDataset();
+  const reloadDataset = useMemo(() => latestRefresh(loadBootstrapDataset, (data) => {
     setDataset(data);
     setSource("api");
     setLoadError("");
-    return data;
+  }), []);
+  const analysisMonitor = useAnalysisMonitor(dataset?.meetings ?? [], reloadDataset);
+
+  const handleDatasetLoadError = useCallback((error: unknown) => {
+    if (error instanceof ApiClientError && error.status === 401) return;
+    setLoadError(error instanceof Error ? `本地API数据加载失败：${error.message}` : "本地API数据加载失败，请确认后端已启动。");
   }, []);
 
-  const handleDatasetLoadError = useCallback(
-    (error: unknown) => {
-      if (error instanceof ApiClientError && error.status === 401) {
-        return;
-      }
-      setDataset(null);
-      setSource("loading");
-      setLoadError(
-        error instanceof Error
-          ? `本地API数据加载失败：${error.message}`
-          : "本地API数据加载失败，请确认后端已启动。",
-      );
-    },
-    [],
-  );
-
   useEffect(() => {
-    let alive = true;
-    void loadBootstrapDataset()
-      .then((data) => {
-        if (!alive) return;
-        setDataset(data);
-        setSource("api");
-      })
-      .catch((error: unknown) => {
-        if (!alive) return;
-        void handleDatasetLoadError(error);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [handleDatasetLoadError]);
+    let subscribed = true;
+    void reloadDataset().catch((error) => { if (subscribed) handleDatasetLoadError(error); });
+    return () => { subscribed = false; };
+  }, [reloadDataset, handleDatasetLoadError]);
 
   const updateDataset = <K extends keyof MvpDataset>(
     key: K,
@@ -4994,22 +4980,12 @@ function IntentBaoShell() {
     });
   };
 
-  const evidence = dataset?.evidence.find((item) => item.id === evidenceId);
-  const evidenceIntent = dataset?.intents.find(
-    (item) => item.evidenceId === evidenceId,
-  );
-  const formalEvidenceIntent = dataset?.formalIntents.find(
-    (item) =>
-      item.evidenceId === evidenceId ||
-      (Boolean(evidenceStatusKey) && item.statusKey === evidenceStatusKey),
-  );
-  const evidenceHistory = (dataset?.history ?? []).filter(
-    (item) =>
-      item.intentId ===
-      (evidenceStatusKey ??
-        formalEvidenceIntent?.statusKey ??
-        evidenceIntent?.id),
-  );
+  const evidence = dataset?.evidence.find((item) => item.id === evidenceSelection?.evidenceId);
+  const decision = dataset && evidenceSelection ? resolveEvidenceDecision(dataset, evidenceSelection) : undefined;
+  const historyKey = evidenceSelection?.statusKey ?? (decision && (
+    "statusKey" in decision ? decision.statusKey : "intentId" in decision ? decision.intentId : decision.id
+  ));
+  const evidenceHistory = dataset?.history.filter((item) => item.intentId === historyKey) ?? [];
   const currentMeta = pageMeta[currentView];
   const latestFormalUpdate = [...(dataset?.formalIntents ?? [])]
     .map((item) => item.confirmedAt)
@@ -5061,6 +5037,9 @@ function IntentBaoShell() {
       case "meetings":
         return (
           <MeetingsPage
+            analysisMonitor={analysisMonitor}
+            packageProjects={dataset.packageProjects ?? []}
+            dictionaries={dataset.dictionaries}
             meetings={dataset.meetings}
             onNavigate={navigateTo}
             source={source}
@@ -5073,7 +5052,7 @@ function IntentBaoShell() {
             speakers={dataset.speakers}
             meetings={dataset.meetings}
             meetingId={speakerMeetingId}
-            setSpeakers={(value) => updateDataset("speakers", value)}
+            functions={dataset.dictionaries.functions}
             onNavigate={navigateTo}
             onMeetingChange={setActivePackageId}
             reloadDataset={reloadDataset}
@@ -5190,16 +5169,16 @@ function IntentBaoShell() {
           {!collapsed ? (
             <>
               <span className="simulation-flag">
-                {source === "loading" ? "数据加载中" : "模拟数据"}
+                {scopeLabel}
               </span>
               <p>
-                {source === "loading" ? "正在连接本地API" : "首期流程验证版"}
+                {source === "loading" ? "正在连接本地API" : "资料包数据属性"}
               </p>
             </>
           ) : (
-            <Tooltip title={source === "loading" ? "数据加载中" : "模拟数据"}>
+            <Tooltip title={scopeLabel}>
               <span className="simulation-dot">
-                {source === "loading" ? "…" : "M"}
+                {source === "loading" ? "…" : scopeLabel.slice(0, 1)}
               </span>
             </Tooltip>
           )}
@@ -5278,7 +5257,7 @@ function IntentBaoShell() {
           ))}
         </nav>
 
-        <DataScopeBanner source={source} />
+        <DataScopeBanner source={source} label={scopeLabel} />
 
         <Content className="app-content">
           {currentView !== "overview" ? (
@@ -5305,15 +5284,11 @@ function IntentBaoShell() {
       </Layout>
 
       <EvidenceDrawer
-        open={Boolean(evidenceId)}
+        open={Boolean(evidenceSelection)}
         evidence={evidence}
-        intent={evidenceIntent}
-        formalIntent={formalEvidenceIntent}
+        decision={decision}
         history={evidenceHistory}
-        onClose={() => {
-          setEvidenceId(undefined);
-          setEvidenceStatusKey(undefined);
-        }}
+        onClose={() => setEvidenceSelection(undefined)}
       />
     </Layout>
   );
