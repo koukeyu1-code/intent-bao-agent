@@ -117,6 +117,8 @@ export type IntentStatus =
 
 export interface MeetingPackage {
   id: string;
+  version?: number;
+  pdfExceptionReason?: string | null;
   title: string;
   customer: string;
   date: string;

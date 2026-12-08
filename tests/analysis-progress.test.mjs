@@ -8,6 +8,13 @@ const task = (run, status, extras = {}) => ({
   attemptCount: 1, version: 1, updatedAt: "2026-09-10T00:00:00Z", ...extras,
 });
 
+test("evidence source warnings clear once every ambiguous quote has a confirmed source", () => {
+  const current = (resolved) => task("current", "已完成", { analysisRunStatus: "已完成",
+    result: { evidence_source_review_count: 2, evidence_source_resolved_count: resolved } });
+  assert.match(analysisRunStatusLabel([current(1)]), /引文来源复核/);
+  assert.equal(analysisRunStatusLabel([current(2)]), "已完成");
+});
+
 test("completed ASR keeps unrecognized counts and timestamps without failing the run", () => {
   const completed = task("current", "已完成", { stage: "音轨与转写", progress: 100,
     result: {

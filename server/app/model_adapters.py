@@ -71,6 +71,11 @@ class ModelContext:
     master_data: dict[str, list[dict[str, Any]]]
 
 
+def label_intent_sources(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Short references are local to the exact request, including a retry."""
+    return [{**item, "source_ref": f"S{index}"} for index, item in enumerate(items, 1)]
+
+
 class IntentModelAdapter(ABC):
     """Provider-neutral boundary. Frontend never depends on model vendors."""
 
@@ -327,12 +332,13 @@ class OllamaIntentModelAdapter(IntentModelAdapter):
         material_summaries: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         prepared: list[dict[str, Any]] = []
-        for material in material_summaries:
+        for material in label_intent_sources(material_summaries):
             raw_content = material.get("content")
             content = raw_content if isinstance(raw_content, str) else ""
             prepared.append(
                 {
                     "id": str(material.get("id") or ""),
+                    "source_ref": material["source_ref"],
                     "type": str(material.get("type") or ""),
                     "name": str(material.get("name") or ""),
                     "content": content,
@@ -425,6 +431,8 @@ class OllamaIntentModelAdapter(IntentModelAdapter):
             "只能使用主数据中存在的ID，不得虚构技术、平台或客户职能。"
             "每条观察必须引用材料中的原始quote；证据不足时attitude_level必须为null，"
             "并填写uncertainty_reason。输出必须严格符合给定JSON Schema。"
+            "将引用条目的source_ref原样填回。若同一条目内原话重复，"
+            "用quote_occurrence标明它在该条目content中从左至右第几次出现（从1起）。"
             "每条观察必须包含attitude_level字段（取值为1-5或null）；"
             "当attitude_level为null时，uncertainty_reason必须填写非空的具体原因。"
             "所有结果仅为AI草稿，不能替代产品规划负责人确认。"
@@ -472,6 +480,8 @@ class OllamaIntentModelAdapter(IntentModelAdapter):
                                 "type": nullable("string")
                             },
                             "quote": {"type": "string"},
+                            "source_ref": {"type": "string"},
+                            "quote_occurrence": {"type": "integer", "minimum": 1},
                             "attitude_level": {
                                 "enum": [1, 2, 3, 4, 5, None]
                             },
@@ -511,6 +521,7 @@ class OllamaIntentModelAdapter(IntentModelAdapter):
                         "required": [
                             "technology_id",
                             "quote",
+                            "source_ref",
                             "confidence",
                             "attitude_level",
                         ],
@@ -658,7 +669,7 @@ class OllamaIntentModelAdapter(IntentModelAdapter):
                 '"function_id":"function-product",'
                 '"speaker_name":"赵总","speaker_role":"产品规划负责人",'
                 '"speaker_organization":"客户研发",'
-                '"quote":"这是材料中的原文，必须逐字引用",'
+                '"source_ref":"S1","quote":"这是材料中的原文，必须逐字引用",'
                 '"attitude_level":4,'
                 '"adoption_stage":"样品／技术验证",'
                 '"support_reason":"认可方向并建议先做样机验证",'

@@ -144,6 +144,76 @@ test("package creation uses server project, customer and function identifiers ve
   });
 });
 
+test("only an audio or transcript without a PDF or recording of the screen needs an exception", () => {
+  for (const [files, expected] of [
+    [["talk.wav"], true], [["interview.srt", "纪要.docx"], true],
+    [["interview.srt", "材料.PDF"], false], [["talk.wav", "meeting.mp4"], false],
+    [["纪要.docx"], false], [["材料.pdf"], false], [[], false],
+  ]) {
+    assert.equal(client.needsPdfException(files.map(client.materialTypeForFile)), expected, files.join(","));
+  }
+});
+
+test("the original meeting stores the PDF exception and uses its version on a later confirmation", async () => {
+  const requests = [];
+  await withClientFetch(async (url, init) => {
+    requests.push([new URL(url).pathname, init.method, JSON.parse(init.body)]);
+    return Response.json({ id: "m1", version: 8 });
+  }, async () => {
+    const created = await client.createMeetingPackage({ projectId: "p", customer: "c", date: "2026-12-08",
+      dataClass: "授权脱敏数据", title: "电话沟通", pdfExceptionReason: "  电话交流无演示文稿  " });
+    await client.savePdfExceptionReason(created.id, 7, "  负责人已核实  ");
+  });
+  assert.equal(requests[0][2].pdf_exception_reason, "电话交流无演示文稿");
+  assert.deepEqual(requests[1], ["/api/meeting-packages/m1", "PATCH", { version: 7, pdf_exception_reason: "负责人已核实" }]);
+});
+
+test("source review requires an explicit candidate and refreshes the saved draft", async () => {
+  const harness = componentHarness();
+  const changes = [];
+  let loads = 0;
+  let refreshed = 0;
+  let canSelect = false;
+  const { EvidenceSourceReview } = await loadModule("../../app/evidence-source-review.tsx", {
+    react: harness.hooks,
+    "./api-client": {
+      loadEvidenceSourceReviews: async () => {
+        loads++;
+        return { version: 4, can_select: canSelect, items: [{ id: "review", technology_id: "tech", quote: "请寄送样机。", reason: "同句出现两次",
+          candidates: [{ id: "a", material_name: "研发纪要", locator: "研发纪要 · 第 2 行" },
+            { id: "b", material_name: "采购纪要", locator: "采购纪要 · 第 2 行", context: "采购经理：请寄送样机。" }],
+          selected_candidate_id: changes.length ? "b" : null }] };
+      },
+      selectEvidenceSource: async (...args) => { changes.push(args); return { observation_id: "draft" }; },
+    },
+  });
+  const props = { runId: "run", packageVersion: 1, dictionaries: { technologies: [], functions: [] }, onSaved: () => { refreshed++; } };
+  const render = () => harness.render(EvidenceSourceReview, props);
+  render();
+  await harness.settle();
+  const readonly = render();
+  assert.match(renderedText(readonly), /请在最新批次完成后复核/);
+  assert.equal(elements(readonly).find((node) => node.props["aria-label"]?.startsWith("选择")).props.disabled, true);
+  canSelect = true;
+  props.packageVersion++;
+  render();
+  await harness.settle();
+  let tree = elements(render());
+  const save = (nodes) => nodes.find((node) => node.props.children === "确认来源并生成草稿");
+  assert.equal(save(tree).props.disabled, true);
+  tree.find((node) => node.props["aria-label"]?.startsWith("选择")).props.onChange({ target: { value: "b" } });
+  tree = elements(render());
+  assert.equal(save(tree).props.disabled, false);
+  await save(tree).props.onClick();
+  await harness.settle();
+  render();
+  await harness.settle();
+  assert.match(renderedText(render()), /已选来源：采购纪要/);
+  assert.deepEqual(changes, [["run", "review", "b", 4]]);
+  assert.equal(loads, 3);
+  assert.equal(refreshed, 1);
+});
+
 test("large uploads report transmitted bytes until the server responds, with no elapsed-time cutoff", async () => {
   const original = globalThis.XMLHttpRequest;
   const progress = [], headers = {};

@@ -35,6 +35,10 @@ export function hasUnalignedMaterials(task: ProcessingTask) {
 
 export function analysisCompletionWarning(tasks: ProcessingTask[]) {
   const warnings: string[] = [];
+  if (tasks.some((task) => task.stage === "意向抽取" &&
+    Number(task.result?.evidence_source_review_count ?? 0) > Number(task.result?.evidence_source_resolved_count ?? 0))) {
+    warnings.push("请查看引文来源复核");
+  }
   if (tasks.some(hasUnalignedMaterials)) warnings.push("有未对齐项");
   if (tasks.some(task => task.stage === "身份辅助匹配" && task.result?.has_warnings === true)) {
     warnings.push("身份推荐未完成，请人工核对");

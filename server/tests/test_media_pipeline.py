@@ -819,8 +819,9 @@ def test_business_queries_only_expose_legacy_or_successful_run_observations(
     # still visible in business views but are not mixed into this batch.
     assert report["analysis_run_id"] == "run-visibility-success"
     assert report["correct"] == 1
-    assert report["traceable"] == 1
-    assert report["error_count"] == 3
+    # The one matched observation has no EvidenceFragment or source file.
+    assert report["traceable"] == 0 and report["untraceable"] == 1
+    assert report["missed"] == 3 and report["error_count"] == 4
 
 
 def test_env_check_endpoint(tmp_path: Path) -> None:

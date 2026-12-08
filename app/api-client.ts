@@ -589,13 +589,14 @@ export const createMeetingPackage = async (
     customer: string;
     date: string;
     dataClass: string;
+    pdfExceptionReason?: string;
     attendeeName?: string;
     attendeeRole?: string;
     attendeeOrganization?: string;
     attendeeFunction?: string;
   },
   clientRequestId?: string,
-): Promise<{ id: string }> => {
+): Promise<{ id: string; pdf_exception_reason?: string | null }> => {
   // Earlier callers supply display names; resolve those from the same server data as the form.
   const legacy = payload.projectId ? undefined : await loadBootstrapDataset();
   const projects = legacy?.packageProjects ?? [];
@@ -605,7 +606,7 @@ export const createMeetingPackage = async (
   const functionId = legacy && payload.attendeeFunction
     ? resolveDictionaryId(legacy.dictionaries.functions, payload.attendeeFunction)
     : payload.attendeeFunction;
-  return request<{ id: string }>("/meeting-packages", {
+  return request<{ id: string; pdf_exception_reason?: string | null }>("/meeting-packages", {
     method: "POST",
     body: JSON.stringify({
       // 幂等键：超时后用户重试同一逻辑提交时复用同一个键，服务端
@@ -616,6 +617,7 @@ export const createMeetingPackage = async (
       title: payload.title,
       meeting_date: payload.date,
       data_scope: payload.dataClass,
+      ...(payload.pdfExceptionReason?.trim() ? { pdf_exception_reason: payload.pdfExceptionReason.trim() } : {}),
       attendees: payload.attendeeName
         ? [
             {
@@ -638,6 +640,47 @@ export const materialTypeForFile = (fileName: string): string => {
   if (lowerName.includes("纪要")) return "人工纪要";
   return "转写稿";
 };
+
+export function needsPdfException(materials: readonly string[]) {
+  return !materials.includes("会议PDF") && !materials.includes("录屏")
+    && materials.some((type) => type === "录音" || type === "转写稿");
+}
+
+export const savePdfExceptionReason = (meetingId: string, version: number, reason: string) =>
+  request(`/meeting-packages/${meetingId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ version, pdf_exception_reason: reason.trim() }),
+  });
+
+export const loadMeetingPackage = (meetingId: string) =>
+  request<{ version: number; pdf_exception_reason: string | null }>(`/meeting-packages/${meetingId}`);
+
+export interface EvidenceSourceReviews {
+  run_id: string;
+  package_id: string;
+  version: number;
+  can_select?: boolean;
+  unavailable_reason?: string | null;
+  items: Array<{
+    id: string;
+    quote: string;
+    technology_id: string;
+    function_id?: string | null;
+    reason: string;
+    candidates: Array<{ id: string; material_name: string; locator: string; context?: string }>;
+    selected_candidate_id?: string | null;
+    observation_id?: string | null;
+  }>;
+}
+
+export const loadEvidenceSourceReviews = (runId: string) =>
+  request<EvidenceSourceReviews>(`/analysis-runs/${runId}/evidence-source-reviews`);
+
+export const selectEvidenceSource = (runId: string, reviewId: string, candidateId: string, version: number) =>
+  request<{ observation_id: string }>(`/analysis-runs/${runId}/evidence-source-reviews/${reviewId}`, {
+    method: "POST",
+    body: JSON.stringify({ candidate_id: candidateId, version }),
+  });
 
 function uploadResponse(status: number, text: string) {
   let body;
@@ -868,11 +911,20 @@ export interface EvaluationReport {
   analysis_run_id: string | null;
   generated_at: string;
   total: number;
+  predicted_total: number;
+  unscorable_outputs: number;
+  matched: number;
   correct: number;
+  mismatched: number;
   missed: number;
+  extra: number;
+  extra_duplicates: number;
   structured_accuracy: number | null;
   traceable: number;
   traceable_rate: number | null;
+  manual_traceable: number;
+  pending_source_review: number;
+  untraceable: number;
   unknown_total: number;
   unknown_missed: number;
   unknown_misjudged: number;
@@ -883,7 +935,11 @@ export interface EvaluationReport {
     attitude: number | null;
     stage: number | null;
   };
-  errors: Array<Record<string, unknown>>;
+  errors: Array<GoldenIntentRecord & {
+    error: string;
+    model?: Omit<GoldenIntentRecord, "quote">;
+    evidence_reason?: string;
+  }>;
   error_count: number;
   notice: string;
 }

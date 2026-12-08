@@ -93,6 +93,7 @@ def test_simple_generation_schema_is_compact_and_guided() -> None:
     assert item["required"] == [
         "technology_id",
         "quote",
+        "source_ref",
         "confidence",
         "attitude_level",
     ]
@@ -108,6 +109,8 @@ def test_simple_generation_schema_is_compact_and_guided() -> None:
         "speaker_role",
         "speaker_organization",
         "quote",
+        "source_ref",
+        "quote_occurrence",
         "attitude_level",
         "adoption_stage",
         "support_reason",

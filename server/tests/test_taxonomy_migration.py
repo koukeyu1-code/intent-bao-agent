@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app import models as m
 from app.database import Database
-from app.schema_migrations import SchemaMigrationError, migrate_database
+from app.schema_migrations import SchemaMigrationError, _alembic_config, migrate_database
 
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -35,10 +35,7 @@ MEDIA_TABLES = {
 
 
 def _config(url: str) -> Config:
-    result = Config(str(SERVER_ROOT / "alembic.ini"))
-    result.set_main_option("script_location", str(SERVER_ROOT / "migrations"))
-    result.set_main_option("sqlalchemy.url", url)
-    return result
+    return _alembic_config(SERVER_ROOT, url)
 
 
 @pytest.mark.parametrize("precreate_current_schema", [False, True])

@@ -9,7 +9,7 @@ import re
 import shutil
 import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -49,6 +49,7 @@ from .model_adapters import (
     _max_output_token_budget,
     get_model_adapter,
     intent_output_budget,
+    label_intent_sources,
 )
 from .stage_adapters import get_stage_adapter
 from .request_budget import estimate_tokens, split_items_for_request
@@ -656,14 +657,14 @@ def _build_model_materials(
         )
 
     if not any(item.get("content") for item in materials):
-        has_media = any(
-            item.material_type in {"录音", "录屏"} for item in files
+        has_downstream_parser = any(
+            item.material_type in {"录音", "录屏"} or Path(item.safe_name).suffix.lower() == ".pdf"
+            for item in files
         )
-        if not has_media:
+        if not has_downstream_parser:
             raise DomainError(
                 422,
-                "当前Ollama意向抽取仅能直接读取TXT、MD、SRT、VTT、DOCX和资料包备注；"
-                "录音、录屏与PDF仍需后续ASR/OCR组件处理。",
+                "材料中没有可读取的正文，请上传含文字的会议材料或补充资料包备注。",
             )
     return materials, readable_ids
 
@@ -724,31 +725,58 @@ def _master_data_for_model(session: Session) -> dict[str, list[dict[str, Any]]]:
     }
 
 
-def _locate_exact_quote(
-    materials: list[dict[str, Any]], quote: str
-) -> tuple[dict[str, Any], int] | None:
-    candidates: list[tuple[int, dict[str, Any], int]] = []
-    for material in materials:
-        content = material.get("content")
-        if not isinstance(content, str):
-            continue
-        offset = content.find(quote)
-        if offset >= 0:
-            # Prefer the most precise derived source over a direct text copy.
-            priority = 0
-            if material.get("start_ms") is not None:
-                priority = 3
-            elif material.get("page_no") is not None:
-                priority = 2
-            elif material.get("frame_no") is not None:
-                priority = 1
-            candidates.append(
-                (priority, material, content.count("\n", 0, offset) + 1 + int(material.get("_line_offset", 0)))
-            )
-    if not candidates:
-        return None
-    _, material, line_no = max(candidates, key=lambda item: item[0])
-    return material, line_no
+class _QuoteMatch(NamedTuple):
+    material: dict[str, Any]
+    line_no: int
+    column_no: int
+    char_offset: int
+    occurrence: int
+
+    def source_key(self) -> tuple:
+        item = self.material
+        return (item.get("source_material_file_id") or item.get("id"),
+                item.get("start_ms"), item.get("end_ms"), item.get("page_no"),
+                item.get("frame_no"), self.line_no, self.column_no)
+
+
+def _quote_matches(material: dict[str, Any], quote: str) -> Iterator[_QuoteMatch]:
+    content = material.get("content")
+    if not quote or not isinstance(content, str):
+        return
+    occurrence = cursor = 0
+    line_no = 1 + int(material.get("_line_offset", int(material.get("source_start_line") or 1) - 1))
+    line_start = -int(material.get("_column_offset", 0))
+    offset = content.find(quote)
+    while offset >= 0:
+        newline = content.rfind("\n", cursor, offset)
+        if newline >= 0:
+            line_no += content.count("\n", cursor, offset)
+            line_start = newline + 1
+        occurrence += 1
+        yield _QuoteMatch(material, line_no, offset - line_start + 1,
+                          int(material.get("content_offset") or 0) + offset, occurrence)
+        cursor = offset
+        offset = content.find(quote, offset + 1)
+
+
+def _resolve_quote(raw: dict, scope: list[dict]) -> tuple[_QuoteMatch | None, list[_QuoteMatch], str]:
+    quote = str(raw.get("quote") or "").strip()
+    matches = [hit for item in scope for hit in _quote_matches(item, quote)]
+    ref, occurrence = raw.get("source_ref"), raw.get("quote_occurrence")
+    scoped = [hit for hit in matches if ref is None or hit.material.get("source_ref") == ref]
+    if occurrence is not None:
+        # An ordinal belongs to one request item. It cannot choose between files.
+        if ref is not None or len({hit.material.get("source_ref") for hit in scoped}) == 1:
+            scoped = [hit for hit in scoped if type(occurrence) is int and hit.occurrence == occurrence]
+    unique = {hit.source_key(): hit for hit in scoped}
+    if len(unique) == 1:
+        return next(iter(unique.values())), [], ""
+    if unique:
+        return None, list(unique.values()), "原话匹配多个来源位置，请核对原件"
+    if matches:
+        candidates = {hit.source_key(): hit for hit in matches}
+        return None, list(candidates.values()), "模型标注的来源或出现次序与原文不符，请核对原件"
+    return None, [], "缺少可在原材料中逐字核对的证据"
 
 
 def _observations_from_request(
@@ -756,36 +784,33 @@ def _observations_from_request(
     parts: list[dict[str, Any]],
     original_materials: list[dict[str, Any]],
 ) -> Iterator[dict[str, Any]]:
-    """Attach only the evidence actually sent in this successful request."""
+    """Resolve evidence using only material visible in this successful request."""
     observations = result.get("observations")
     if not isinstance(observations, list) or not observations:
         return
     scope = []
-    source_fields = ("id", "source_material_file_id", "type", "name")
-    for part in parts:
+    source_fields = ("id", "source_material_file_id", "type", "name", "source_start_line")
+    for part in label_intent_sources(parts):
         offset = int(part.get("content_offset") or 0)
         line_offset = int(part.get("source_start_line") or 1) - 1
+        column_offset = 0
         if offset:
             original = next(
                 (item for item in original_materials
                  if all(item.get(key) == part.get(key) for key in source_fields)),
                 part,
             )
-            line_offset += str(original.get("content") or "").count("\n", 0, offset)
-        scope.append({**part, "_line_offset": line_offset})
+            original_text = str(original.get("content") or "")
+            line_offset += original_text.count("\n", 0, offset)
+            column_offset = offset - 1 - original_text.rfind("\n", 0, offset)
+        scope.append({**part, "_line_offset": line_offset, "_column_offset": column_offset})
     for observation in observations:
         if not isinstance(observation, dict):
             continue
-        quote = str(observation.get("quote") or "").strip()
-        located = _locate_exact_quote(scope, quote) if quote else None
-        source_key = None
-        if located:
-            source, _ = located
-            quote_offset = int(source.get("content_offset") or 0) + source["content"].find(quote)
-            source_key = (source.get("source_material_file_id"), source.get("start_ms"),
-                          source.get("end_ms"), source.get("page_no"), source.get("frame_no"),
-                          source.get("source_start_line"), quote_offset)
-        yield {**observation, "_source_scope": scope, "_source_key": source_key}
+        match, candidates, reason = _resolve_quote(observation, scope)
+        key = match.source_key() if match else tuple(hit.source_key() for hit in candidates)
+        yield {**observation, "_source_match": match, "_source_candidates": candidates,
+               "_source_reason": reason, "_source_key": key}
 
 
 def _optional_non_negative_int(value: Any) -> int | None:
@@ -2195,6 +2220,7 @@ def _persist_model_observations(
     adapter_result: dict[str, Any],
     adapter: IntentModelAdapter,
     material_file_ids: set[str] | None = None,
+    source_reviews: list[dict] | None = None,
 ) -> tuple[int, int, list[str]]:
     observations = adapter_result.get("observations")
     if not isinstance(observations, list):
@@ -2241,11 +2267,6 @@ def _persist_model_observations(
             unresolved.append(f"第{index}条技术无法映射到基础字典")
             continue
         quote = str(raw.get("quote") or "").strip()
-        located = _locate_exact_quote(raw.get("_source_scope", materials), quote) if quote else None
-        if located is None:
-            unresolved.append(f"第{index}条缺少可在原材料中逐字核对的证据")
-            continue
-
         platform_id = raw.get("generic_platform_id")
         if platform_id not in platform_ids:
             platform_id = None
@@ -2256,150 +2277,307 @@ def _persist_model_observations(
         if attitude not in {1, 2, 3, 4, 5, None}:
             unresolved.append(f"第{index}条意向档位越界")
             continue
-        adoption_stage = raw.get("adoption_stage")
-        if adoption_stage not in _ADOPTION_STAGES:
-            adoption_stage = None
-        try:
-            confidence = min(1.0, max(0.0, float(raw.get("confidence", 0.5))))
-        except (TypeError, ValueError):
-            confidence = 0.5
-        bottlenecks = [
-            str(item).strip()
-            for item in (raw.get("bottlenecks") or [])
-            if str(item).strip()
-        ][:20]
-        material, line_no = located
-        source = _evidence_source(
-            material,
-            valid_file_ids=valid_file_ids,
-            line_no=line_no,
-        )
-        # A model may quote package notes, but those notes are not an uploaded
-        # source that can be opened later.  Keep the item unresolved instead
-        # of manufacturing a formally confirmable evidence chain.
+        raw = {**raw, "technology_id": technology_id, "function_id": function_id,
+               "generic_platform_id": platform_id, "quote": quote}
+        if "_source_match" in raw:
+            match, candidates, reason = raw["_source_match"], raw["_source_candidates"], raw["_source_reason"]
+        else:
+            match, candidates, reason = _resolve_quote(raw, label_intent_sources(materials))
+        if match is None:
+            unresolved.append(f"第{index}条{reason}")
+            if source_reviews is not None and candidates:
+                options = [_matched_source(hit, valid_file_ids, detailed=True, quote=quote) for hit in candidates]
+                options = [{**option, "id": m.new_id()} for option in options if option["material_file_id"]]
+                if options:
+                    source_reviews.append({
+                        "id": m.new_id(), "model_name": adapter.model_name, "reason": reason,
+                        "unresolved_reason": unresolved[-1], "candidates": options,
+                        "proposal": {key: raw.get(key) for key in _REVIEW_PROPOSAL_FIELDS},
+                        "selected_candidate_id": None, "observation_id": None,
+                    })
+            continue
+
+        source = _matched_source(match, valid_file_ids, detailed=raw.get("quote_occurrence") is not None)
         if source["material_file_id"] is None:
             unresolved.append(f"第{index}条证据无法关联原始材料文件")
             continue
-
-        speaker_label = str(
-            material.get("speaker_label")
-            # 文本材料没有分离器标签，回退名必须带任务作用域（与音频链路的
-            # run 级哈希一致）：跨运行复用 "Speaker {序号}" 会把新观察挂到
-            # 上一次已人工确认的说话人身上，绕过身份校验。
-            or "Speaker " + hashlib.sha256(
-                f"{run.id}|text|{index}".encode("utf-8")
-            ).hexdigest()[:20]
-        ).strip()
-        speaker = speakers_by_label.get(speaker_label)
-        if speaker is None:
-            speaker = m.SpeakerCluster(
-                package_id=package.id,
-                label=speaker_label,
-                recommended_name=(
-                    str(raw.get("speaker_name")).strip()
-                    if raw.get("speaker_name")
-                    else f"待确认人员{len(speakers_by_label) + 1}"
-                ),
-                recommended_role=(
-                    str(raw.get("speaker_role")).strip()
-                    if raw.get("speaker_role")
-                    else None
-                ),
-                recommended_organization=(
-                    str(raw.get("speaker_organization")).strip()
-                    if raw.get("speaker_organization")
-                    else "客户组织（待确认）"
-                ),
-                recommended_function_id=function_id,
-                confidence=confidence,
-                status="待确认",
-            )
-            session.add(speaker)
-            session.flush()
-            speakers_by_label[speaker_label] = speaker
-        else:
-            # ASR creates the stable cluster first.  Intent extraction may add
-            # useful identity hints, but must not replace a human-confirmed
-            # identity or erase earlier recommendations.
-            if speaker.status != "已确认":
-                if not speaker.recommended_name and raw.get("speaker_name"):
-                    speaker.recommended_name = str(raw["speaker_name"]).strip()
-                if not speaker.recommended_role and raw.get("speaker_role"):
-                    speaker.recommended_role = str(raw["speaker_role"]).strip()
-                if (
-                    not speaker.recommended_organization
-                    and raw.get("speaker_organization")
-                ):
-                    speaker.recommended_organization = str(
-                        raw["speaker_organization"]
-                    ).strip()
-                if (
-                    speaker.recommended_function_id is None
-                    and function_id is not None
-                ):
-                    speaker.recommended_function_id = function_id
-                if speaker.confidence is None:
-                    speaker.confidence = confidence
-        observation_speaker_ids.add(speaker.id)
-        evidence = m.EvidenceFragment(
-            package_id=package.id,
-            material_file_id=source["material_file_id"],
-            evidence_type=source["evidence_type"],
-            locator=source["locator"],
-            excerpt=quote,
-            start_ms=source["start_ms"],
-            end_ms=source["end_ms"],
-            page_no=source["page_no"],
-            frame_no=source["frame_no"],
-            confidence=confidence,
-            playback_available=source["playback_available"],
-        )
-        session.add(evidence)
-        session.flush()
-        snapshot = {
-            "quote": quote,
-            "technology_id": technology_id,
-            "function_id": function_id,
-            "attitude_level": attitude,
-            "adoption_stage": adoption_stage,
-            "support_reason": raw.get("support_reason"),
-            "resistance_reason": raw.get("resistance_reason"),
-            "bottlenecks": bottlenecks,
-            "decision_influence": raw.get("decision_influence"),
-            "confidence": confidence,
-            "uncertainty_reason": raw.get("uncertainty_reason"),
-            "analysis_run_id": run.id,
-            "model_name": adapter.model_name,
-            "prompt_version": "intent-prompt-v2-ollama",
-            "rule_version": "business-rule-v1",
-        }
-        session.add(
-            m.RawIntentObservation(
-                package_id=package.id,
-                analysis_run_id=run.id,
-                customer_id=package.customer_id,
-                technology_id=technology_id,
-                generic_platform_id=platform_id,
-                function_id=function_id,
-                speaker_id=speaker.id,
-                evidence_id=evidence.id,
-                raw_quote=quote,
-                suggested_attitude=attitude,
-                suggested_adoption_stage=adoption_stage,
-                support_reason=raw.get("support_reason"),
-                resistance_reason=raw.get("resistance_reason"),
-                bottlenecks=bottlenecks,
-                decision_influence=raw.get("decision_influence"),
-                confidence=confidence,
-                status="待确认",
-                uncertainty_reason=raw.get("uncertainty_reason"),
-                model_name=adapter.model_name,
-                prompt_version="intent-prompt-v2-ollama",
-                ai_snapshot=snapshot,
-            )
-        )
+        observation = _write_sourced_observation(
+            session, package, run, raw, source, speakers_by_label, str(index), adapter.model_name)
+        observation_speaker_ids.add(observation.speaker_id)
         created += 1
     return len(observation_speaker_ids), created, unresolved
+
+
+_REVIEW_PROPOSAL_FIELDS = (
+    "technology_id", "function_id", "generic_platform_id", "quote", "attitude_level", "adoption_stage",
+    "speaker_name", "speaker_role", "speaker_organization", "support_reason", "resistance_reason",
+    "bottlenecks", "decision_influence", "confidence", "uncertainty_reason",
+)
+
+
+def _matched_source(match: _QuoteMatch, valid_file_ids: set[str], *, detailed: bool, quote: str = "") -> dict:
+    item = match.material
+    source = _evidence_source(item, valid_file_ids=valid_file_ids, line_no=match.line_no)
+    derived = source["evidence_type"] in {"转写片段", "PDF页面", "录屏关键帧"}
+    if detailed or (derived and item.get("content_offset")) or (not derived and match.column_no > 1):
+        if derived:
+            source["locator"] += f" · 第{match.line_no}行"
+        source["locator"] += f" 第{match.column_no}列"
+    if quote:
+        start = match.char_offset - int(item.get("content_offset") or 0)
+        end = start + len(quote)
+        text = item["content"]
+        excerpt = quote if len(quote) <= 96 else quote[:64] + "…" + quote[-31:]
+        source["context"] = text[max(0, start - 64):start] + excerpt + text[end:end + 64]
+    return {**source, "material_name": item.get("source_material_name") or item.get("name"),
+            "speaker_label": item.get("speaker_label")}
+
+
+def _write_sourced_observation(
+    session: Session, package: m.MeetingPackage, run: m.AnalysisRun, raw: dict, source: dict,
+    speakers_by_label: dict[str, m.SpeakerCluster], index: str, model_name: str,
+) -> m.RawIntentObservation:
+    technology_id, function_id = raw["technology_id"], raw.get("function_id")
+    platform_id, attitude, quote = raw.get("generic_platform_id"), raw.get("attitude_level"), raw["quote"]
+    adoption_stage = raw.get("adoption_stage")
+    if adoption_stage not in _ADOPTION_STAGES:
+        adoption_stage = None
+    try:
+        confidence = min(1.0, max(0.0, float(raw.get("confidence", 0.5))))
+    except (TypeError, ValueError):
+        confidence = 0.5
+    bottlenecks = [
+        str(item).strip()
+        for item in (raw.get("bottlenecks") or [])
+        if str(item).strip()
+    ][:20]
+    speaker_label = str(
+        source.get("speaker_label")
+        # 文本材料没有分离器标签，回退名必须带任务作用域（与音频链路的
+        # run 级哈希一致）：跨运行复用 "Speaker {序号}" 会把新观察挂到
+        # 上一次已人工确认的说话人身上，绕过身份校验。
+        or "Speaker " + hashlib.sha256(
+            f"{run.id}|text|{index}".encode("utf-8")
+        ).hexdigest()[:20]
+    ).strip()
+    speaker = speakers_by_label.get(speaker_label)
+    if speaker is None:
+        speaker = m.SpeakerCluster(
+            package_id=package.id,
+            label=speaker_label,
+            recommended_name=(
+                str(raw.get("speaker_name")).strip()
+                if raw.get("speaker_name")
+                else f"待确认人员{len(speakers_by_label) + 1}"
+            ),
+            recommended_role=(
+                str(raw.get("speaker_role")).strip()
+                if raw.get("speaker_role")
+                else None
+            ),
+            recommended_organization=(
+                str(raw.get("speaker_organization")).strip()
+                if raw.get("speaker_organization")
+                else "客户组织（待确认）"
+            ),
+            recommended_function_id=function_id,
+            confidence=confidence,
+            status="待确认",
+        )
+        session.add(speaker)
+        session.flush()
+        speakers_by_label[speaker_label] = speaker
+    else:
+        # ASR creates the stable cluster first.  Intent extraction may add
+        # useful identity hints, but must not replace a human-confirmed
+        # identity or erase earlier recommendations.
+        if speaker.status != "已确认":
+            if not speaker.recommended_name and raw.get("speaker_name"):
+                speaker.recommended_name = str(raw["speaker_name"]).strip()
+            if not speaker.recommended_role and raw.get("speaker_role"):
+                speaker.recommended_role = str(raw["speaker_role"]).strip()
+            if (
+                not speaker.recommended_organization
+                and raw.get("speaker_organization")
+            ):
+                speaker.recommended_organization = str(
+                    raw["speaker_organization"]
+                ).strip()
+            if (
+                speaker.recommended_function_id is None
+                and function_id is not None
+            ):
+                speaker.recommended_function_id = function_id
+            if speaker.confidence is None:
+                speaker.confidence = confidence
+    evidence = m.EvidenceFragment(
+        package_id=package.id,
+        material_file_id=source["material_file_id"],
+        evidence_type=source["evidence_type"],
+        locator=source["locator"],
+        excerpt=quote,
+        start_ms=source["start_ms"],
+        end_ms=source["end_ms"],
+        page_no=source["page_no"],
+        frame_no=source["frame_no"],
+        confidence=confidence,
+        playback_available=source["playback_available"],
+    )
+    session.add(evidence)
+    session.flush()
+    snapshot = {
+        "quote": quote,
+        "technology_id": technology_id,
+        "function_id": function_id,
+        "attitude_level": attitude,
+        "adoption_stage": adoption_stage,
+        "support_reason": raw.get("support_reason"),
+        "resistance_reason": raw.get("resistance_reason"),
+        "bottlenecks": bottlenecks,
+        "decision_influence": raw.get("decision_influence"),
+        "confidence": confidence,
+        "uncertainty_reason": raw.get("uncertainty_reason"),
+        "analysis_run_id": run.id,
+        "model_name": model_name,
+        "prompt_version": "intent-prompt-v2-ollama",
+        "rule_version": "business-rule-v1",
+    }
+    observation = m.RawIntentObservation(
+        package_id=package.id,
+        analysis_run_id=run.id,
+        customer_id=package.customer_id,
+        technology_id=technology_id,
+        generic_platform_id=platform_id,
+        function_id=function_id,
+        speaker_id=speaker.id,
+        evidence_id=evidence.id,
+        raw_quote=quote,
+        suggested_attitude=attitude,
+        suggested_adoption_stage=adoption_stage,
+        support_reason=raw.get("support_reason"),
+        resistance_reason=raw.get("resistance_reason"),
+        bottlenecks=bottlenecks,
+        decision_influence=raw.get("decision_influence"),
+        confidence=confidence,
+        status="待确认",
+        uncertainty_reason=raw.get("uncertainty_reason"),
+        model_name=model_name,
+        prompt_version="intent-prompt-v2-ollama",
+        ai_snapshot=snapshot,
+    )
+    session.add(observation)
+    return observation
+
+
+def _source_review_unavailable(session: Session, run: m.AnalysisRun, package: m.MeetingPackage) -> str | None:
+    if run.status != "已完成" or run.cancel_requested_at is not None:
+        return "只能复核成功完成的分析批次"
+    latest_id = session.scalar(select(m.AnalysisRun.id).where(
+        m.AnalysisRun.package_id == package.id,
+    ).order_by(m.AnalysisRun.created_at.desc(), m.AnalysisRun.id.desc()).limit(1))
+    if latest_id != run.id or package.status not in {"待身份校验", "待意向确认", "已确认"}:
+        return "资料包或分析批次已变更，请在当前批次复核来源"
+    if run.material_fingerprint:
+        files = session.scalars(select(m.MaterialFile).where(
+            m.MaterialFile.package_id == package.id, m.MaterialFile.is_deleted.is_(False))).all()
+        if _material_fingerprint(files) != run.material_fingerprint:
+            return "资料包材料已变更，请重新分析后复核来源"
+    return None
+
+
+def evidence_source_reviews(session: Session, run: m.AnalysisRun) -> dict:
+    items = []
+    if run.status == "已完成" and run.cancel_requested_at is None:
+        for row in (run.result_summary or {}).get("evidence_source_reviews", []):
+            items.append({
+                "id": row["id"], "reason": row["reason"],
+                **{key: row["proposal"].get(key) for key in ("quote", "technology_id", "function_id")},
+                "candidates": [{key: candidate.get(key) for key in (
+                    "id", "material_file_id", "material_name", "locator", "context",
+                    "start_ms", "end_ms", "page_no", "frame_no",
+                )} for candidate in row["candidates"]],
+                "observation_id": row["observation_id"], "selected_candidate_id": row["selected_candidate_id"],
+            })
+    unavailable = _source_review_unavailable(session, run, session.get(m.MeetingPackage, run.package_id))
+    return {"run_id": run.id, "package_id": run.package_id, "version": run.version, "items": items,
+            "can_select": not unavailable, "unavailable_reason": unavailable}
+
+
+def select_evidence_source(
+    session: Session, run: m.AnalysisRun, review_id: str, candidate_id: str, version: int, actor: str,
+) -> dict:
+    package = session.get(m.MeetingPackage, run.package_id)
+    _lock_package(session, package)
+    session.refresh(run)
+    rows = list((run.result_summary or {}).get("evidence_source_reviews", []))
+    review = next((row for row in rows if row["id"] == review_id), None)
+    if review is None:
+        raise DomainError(404, "此批次没有该来源复核项")
+    unavailable = _source_review_unavailable(session, run, package)
+    if unavailable:
+        raise DomainError(409, unavailable)
+    if review["observation_id"]:
+        if review["selected_candidate_id"] != candidate_id:
+            raise DomainError(409, "该原话的证据来源已由其他操作选定")
+        visible = session.scalar(select(m.RawIntentObservation.id).where(
+            m.RawIntentObservation.id == review["observation_id"], m.RawIntentObservation.analysis_run_id == run.id,
+            m.RawIntentObservation.package_id == package.id, visible_observation_clause()))
+        if visible is None:
+            raise DomainError(409, "已选择来源的草稿不再可用，请刷新资料包")
+        return {"run_id": run.id, "version": run.version, "observation_id": review["observation_id"],
+                "idempotent": True}
+    if run.version != version:
+        raise DomainError(409, "复核列表已更新，请刷新后再选择")
+    source = next((candidate for candidate in review["candidates"] if candidate["id"] == candidate_id), None)
+    if source is None:
+        raise DomainError(422, "请选择该原话列出的候选来源")
+    material = session.get(m.MaterialFile, source["material_file_id"])
+    if material is None or material.is_deleted or material.package_id != package.id:
+        raise DomainError(409, "候选原件已移除或不属于本资料包，请重新分析")
+    raw = review["proposal"]
+    for model, key in ((m.Technology, "technology_id"), (m.CustomerFunction, "function_id"),
+                       (m.GenericPlatform, "generic_platform_id")):
+        if raw.get(key):
+            item = session.get(model, raw[key])
+            if item is None or not item.active:
+                raise DomainError(409, "该建议关联的基础字典已变更，请重新分析")
+    speakers = {row.label: row for row in session.scalars(select(m.SpeakerCluster).where(
+        m.SpeakerCluster.package_id == package.id))}
+    observation = _write_sourced_observation(session, package, run, raw, source, speakers, review_id, review["model_name"])
+    session.flush()
+    rows = [{**row, "selected_candidate_id": candidate_id, "observation_id": observation.id}
+            if row["id"] == review_id else row for row in rows]
+    summary = run.result_summary
+    resolved = sum(bool(item["observation_id"]) for item in rows)
+    observations = int(summary.get("observation_count", 0)) + 1
+    run.result_summary = {
+        **summary, "evidence_source_reviews": rows, "evidence_source_resolved_count": resolved,
+        "observation_count": observations, "unresolved_count": max(0, int(summary.get("unresolved_count", 0)) - 1),
+        "unresolved_reasons": [reason for reason in summary.get("unresolved_reasons", [])
+                               if reason != review["unresolved_reason"]],
+        "speaker_count": session.scalar(select(func.count(func.distinct(m.RawIntentObservation.speaker_id))).where(
+            m.RawIntentObservation.analysis_run_id == run.id)),
+    }
+    task = session.scalar(select(m.ProcessingTask).where(
+        m.ProcessingTask.analysis_run_id == run.id, m.ProcessingTask.stage == "意向抽取"))
+    if task:
+        task.result_json = json.dumps({**json.loads(task.result_json or "{}"), "observations": observations,
+                                       "evidence_source_resolved_count": resolved}, ensure_ascii=False)
+    run.version += 1
+    speaker = session.get(m.SpeakerCluster, observation.speaker_id)
+    if speaker.status != "已确认":
+        package.status = "待身份校验"
+    elif package.status != "待身份校验":
+        package.status = "待意向确认"
+    package.confirmed_at = package.confirmed_by = None
+    package.version += 1
+    session.add(m.ConfirmationRecord(
+        target_type="raw_intent_observation", target_id=observation.id, action="选择证据来源", actor=actor,
+        after_snapshot={"analysis_run_id": run.id, "review_id": review_id, "candidate_id": candidate_id,
+                        "material_file_id": material.id, "evidence_id": observation.evidence_id},
+    ))
+    session.commit()
+    return {"run_id": run.id, "version": run.version, "observation_id": observation.id, "idempotent": False}
 
 
 def _snapshot(model: Any, fields: list[str]) -> dict[str, Any]:
@@ -2846,6 +3024,13 @@ class AnalysisSubmission(NamedTuple):
     cancelled_runs: int
 
 
+def _material_fingerprint(files: Iterable[m.MaterialFile]) -> str:
+    return hashlib.sha256(json.dumps(
+        sorted((item.id, item.sha256, item.material_type) for item in files),
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+
+
 def submit_analysis_run(
     session: Session,
     package: m.MeetingPackage,
@@ -2891,11 +3076,11 @@ def submit_analysis_run(
         item.material_type in {"录音", "转写稿"} for item in files
     )
     has_screen_recording = any(item.material_type == "录屏" for item in files)
-    requires_pdf = has_recording and not has_screen_recording
+    missing_required_pdf = has_recording and not has_screen_recording and not has_pdf
     missing_material = None
     if not files:
         missing_material = "至少上传一份可分析材料后才能开始分析"
-    elif requires_pdf and not has_pdf and not package.pdf_exception_reason:
+    elif missing_required_pdf and not (package.pdf_exception_reason or "").strip():
         missing_material = "录音或转写稿需要同步上传会议PDF；如确实没有PDF，请先填写例外原因并由负责人确认。"
     if missing_material:
         # 首次分析可提示补资料。重跑被拒时保留正在分析的资料包状态。
@@ -2919,10 +3104,7 @@ def submit_analysis_run(
         )
         session.commit()
         raise DomainError(422, missing_material)
-    fingerprint = hashlib.sha256(json.dumps(
-        sorted((item.id, item.sha256, item.material_type) for item in files),
-        ensure_ascii=False, separators=(",", ":"),
-    ).encode("utf-8")).hexdigest()
+    fingerprint = _material_fingerprint(files)
     # A retry of the same origin, or overlapping force requests that both saw
     # the previous generation, share the replacement. Once its worker starts,
     # a fresh deliberate force request can supersede it again.
@@ -2951,7 +3133,7 @@ def submit_analysis_run(
     if force:
         predecessor = active if active is not None else latest
         force_source = retry_source_id or (predecessor.id if predecessor is not None else package.id)
-    package.material_completeness = "完整"
+    package.material_completeness = "资料不完整" if missing_required_pdf else "完整"
     package.last_error = None
 
     run = m.AnalysisRun(
@@ -3049,6 +3231,7 @@ def execute_analysis_run(
         for item in files
     ]
     identity_warning = None
+    source_reviews: list[dict] = []
     readable_material_ids: set[str] = set()
     master_data: dict[str, list[dict[str, Any]]] = {}
     if adapter.name != "mock":
@@ -3103,6 +3286,9 @@ def execute_analysis_run(
                 )
             )
             readable_material_ids |= parsed_readable
+            if (files and all(Path(item.safe_name).suffix.lower() == ".pdf" for item in files)
+                    and not readable_material_ids and not (package.notes or "").strip()):
+                raise DomainError(422, "PDF未提取到文字，请上传文字版PDF或补充会议纪要后重试。")
             _update_task(
                 session,
                 run,
@@ -3226,7 +3412,7 @@ def execute_analysis_run(
                         return adapter.analyze(
                             ModelContext(
                                 package_id=package.id, customer_id=package.customer_id,
-                                material_summaries=batch_items, master_data=master_data,
+                                material_summaries=label_intent_sources(batch_items), master_data=master_data,
                             ),
                             # 输出预算与分批口径一致（按项数与内容长度取大），
                             # 避免 num_predict 截断（output_limit 硬失败）。
@@ -3307,6 +3493,7 @@ def execute_analysis_run(
                     adapter_result,
                     adapter,
                     material_file_ids={item.id for item in files},
+                    source_reviews=source_reviews,
                 )
             )
             _update_task(
@@ -3317,6 +3504,7 @@ def execute_analysis_run(
                 progress=100,
                 result_json={
                     "observations": observation_count,
+                    "evidence_source_review_count": len(source_reviews),
                     "batches": len(batches),
                     "mode": "分批分析",
                 },
@@ -3370,8 +3558,11 @@ def execute_analysis_run(
             "speaker_count": speaker_count,
             "observation_count": observation_count,
             "unresolved_count": len(unresolved),
+            "evidence_source_review_count": len(source_reviews),
+            "evidence_source_resolved_count": 0,
             "unresolved_reasons": unresolved[:20],
             "data_scope": package.data_scope,
+            **({"evidence_source_reviews": source_reviews} if source_reviews else {}),
         }
         completion = session.execute(
             update(m.AnalysisRun)
@@ -3940,6 +4131,16 @@ def confirm_observation(
             or observation.suggested_adoption_stage
         )
     )
+    previous_adoption_by_effective_date = max(
+        (item for item in existing_adoptions if item.effective_at <= package.meeting_date),
+        key=lambda item: (item.effective_at, item.version_no),
+        default=None,
+    )
+    stage_at_meeting = requested_adoption_stage
+    stage_effective_at = package.meeting_date if requested_adoption_stage else None
+    if stage_at_meeting is None and previous_adoption_by_effective_date is not None:
+        stage_at_meeting = previous_adoption_by_effective_date.stage
+        stage_effective_at = previous_adoption_by_effective_date.effective_at
     current_adoption_same_package = False
     if current_adoption:
         for source_id in current_adoption.source_observation_ids or []:
@@ -4076,10 +4277,8 @@ def confirm_observation(
         "is_resistance": payload.is_resistance,
         "conditions": payload.conditions,
         "bottlenecks": payload.bottlenecks,
-        "adoption_stage": (
-            requested_adoption_stage
-            or (current_adoption.stage if current_adoption else None)
-        ),
+        "adoption_stage": stage_at_meeting,
+        "adoption_stage_effective_at": stage_effective_at.isoformat() if stage_effective_at else None,
         "support_reason": observation.support_reason,
         "resistance_reason": observation.resistance_reason,
         "decision_influence": observation.decision_influence,
@@ -4151,15 +4350,6 @@ def confirm_observation(
         if previous_adoption and adoption_becomes_current:
             previous_adoption.is_current = False
             session.flush()
-        previous_adoption_by_effective_date = max(
-            (
-                item
-                for item in existing_adoptions
-                if item.effective_at <= package.meeting_date
-            ),
-            key=lambda item: (item.effective_at, item.version_no),
-            default=None,
-        )
         adoption = m.AdoptionStageState(
             status_key=adoption_key,
             customer_id=observation.customer_id,

@@ -22,7 +22,7 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -70,6 +70,7 @@ from .presenters import (
 )
 from .schemas import (
     AnalyzeRequest,
+    EvidenceSourceSelection,
     EvalRunRequest,
     IntentConfirmRequest,
     MeetingPackageCreate,
@@ -95,10 +96,12 @@ from .services import (
     confirm_speaker,
     submit_analysis_run,
     ensure_ai_snapshot,
+    evidence_source_reviews,
     merge_speakers,
     observation_review_snapshot,
     request_analysis_run_cancellation,
     save_uploaded_file,
+    select_evidence_source,
     split_speaker,
 )
 from .stage_orchestrator import (
@@ -136,11 +139,32 @@ AdminUser = Annotated[AppUser, Depends(require_roles(ROLE_ADMIN))]
 logger = logging.getLogger(__name__)
 
 
+def _analysis_summary(run: m.AnalysisRun) -> dict | None:
+    if run.result_summary is None:
+        return None
+    return {key: value for key, value in run.result_summary.items() if key != "evidence_source_reviews"}
+
+
 def _get_or_404(session: Session, model, item_id: str, label: str):
     item = session.get(model, item_id)
     if item is None:
         raise HTTPException(status_code=404, detail=f"{label}不存在")
     return item
+
+
+def _record_pdf_exception_change(
+    session: Session, package: m.MeetingPackage, previous_reason: str | None, user: AppUser
+) -> None:
+    if package.pdf_exception_reason == previous_reason:
+        return
+    session.add(m.ConfirmationRecord(
+        target_type="meeting_package",
+        target_id=package.id,
+        action="确认无配套PDF" if package.pdf_exception_reason else "撤销无配套PDF确认",
+        actor=audit_actor(user),
+        before_snapshot={"pdf_exception_reason": previous_reason},
+        after_snapshot={"pdf_exception_reason": package.pdf_exception_reason, "version": package.version},
+    ))
 
 
 def _get_visible_observation_or_404(
@@ -637,7 +661,7 @@ def create_app(
     def create_meeting_package(
         payload: MeetingPackageCreate,
         session: DbSession,
-        _user: EditorUser,
+        user: EditorUser,
     ) -> dict:
         _get_or_404(session, m.Project, payload.project_id, "项目")
         _get_or_404(session, m.Customer, payload.customer_id, "客户")
@@ -681,6 +705,7 @@ def create_app(
                 if existing is not None:
                     return public_package(session, existing, include_detail=True)
             raise
+        _record_pdf_exception_change(session, item, None, user)
         for attendee in payload.attendees:
             session.add(
                 m.MeetingAttendee(
@@ -708,18 +733,25 @@ def create_app(
         package_id: str,
         payload: MeetingPackageUpdate,
         session: DbSession,
-        _user: EditorUser,
+        user: EditorUser,
     ) -> dict:
         item = _get_or_404(session, m.MeetingPackage, package_id, "会议资料包")
-        if item.version != payload.version:
+        previous_reason = item.pdf_exception_reason
+        changes = payload.model_dump(exclude_unset=True, exclude={"version"})
+        version_matched = item.version == payload.version and session.execute(
+            update(m.MeetingPackage)
+            .where(m.MeetingPackage.id == package_id, m.MeetingPackage.version == payload.version)
+            .values(**changes, version=payload.version + 1)
+            .execution_options(synchronize_session=False)
+        ).rowcount == 1
+        session.refresh(item)
+        if not version_matched:
             raise HTTPException(
                 status_code=409,
                 detail=f"资料包已更新，请刷新后重试（当前版本{item.version}）",
             )
-        changes = payload.model_dump(exclude_unset=True, exclude={"version"})
-        for field, value in changes.items():
-            setattr(item, field, value)
-        item.version += 1
+        if "pdf_exception_reason" in changes:
+            _record_pdf_exception_change(session, item, previous_reason, user)
         session.commit()
         session.refresh(item)
         return public_package(session, item, include_detail=True)
@@ -816,7 +848,7 @@ def create_app(
                 "adapter": run.adapter,
                 "model_name": run.model_name,
                 "status": run.status,
-                "result_summary": run.result_summary,
+                "result_summary": _analysis_summary(run),
                 "started_at": iso(run.started_at),
                 "finished_at": iso(run.finished_at),
             },
@@ -986,7 +1018,7 @@ def create_app(
                 "adapter": run.adapter,
                 "model_name": run.model_name,
                 "status": run.status,
-                "result_summary": run.result_summary,
+                "result_summary": _analysis_summary(run),
             },
             "stages": [public_task(item) for item in tasks],
             "message": (
@@ -994,6 +1026,20 @@ def create_app(
                 else "相同资料的替换任务已经提交，可通过任务接口查看进度。"
             ),
         }
+
+    @app.get("/api/analysis-runs/{run_id}/evidence-source-reviews", tags=["证据"])
+    def list_evidence_source_reviews(run_id: str, session: DbSession, user: CurrentUser) -> dict:
+        result = evidence_source_reviews(session, _get_or_404(session, m.AnalysisRun, run_id, "分析任务"))
+        if result["can_select"] and user.role not in {ROLE_ADMIN, ROLE_USER}:
+            result.update(can_select=False, unavailable_reason="当前账号仅可查看候选来源")
+        return result
+
+    @app.post("/api/analysis-runs/{run_id}/evidence-source-reviews/{review_id}", tags=["证据"])
+    def choose_evidence_source(
+        run_id: str, review_id: str, payload: EvidenceSourceSelection, session: DbSession, user: EditorUser,
+    ) -> dict:
+        run = _get_or_404(session, m.AnalysisRun, run_id, "分析任务")
+        return select_evidence_source(session, run, review_id, payload.candidate_id, payload.version, audit_actor(user))
 
     @app.get(
         "/api/analysis-runs/{run_id}/artifacts",
@@ -1206,6 +1252,7 @@ def create_app(
         report = run_evaluation(
             session,
             package_id=payload.package_id,
+            data_dir=settings.data_dir,
             analysis_run_id=payload.analysis_run_id,
             golden=[item.model_dump() for item in payload.golden],
         )

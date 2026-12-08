@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     SecretStr,
+    StringConstraints,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -16,6 +17,7 @@ from pydantic.json_schema import SkipJsonSchema
 
 
 DataScope = Literal["模拟数据", "授权脱敏数据", "企业真实敏感数据"]
+PdfExceptionReason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
 AdoptionStage = Literal[
     "未明确／未进入",
     "初步了解",
@@ -48,7 +50,7 @@ class MeetingPackageCreate(StrictRequestModel):
     data_scope: DataScope
     retention_days: int | None = Field(default=None, ge=1, le=3650)
     notes: str | None = Field(default=None, max_length=4000)
-    pdf_exception_reason: str | None = Field(default=None, max_length=1000)
+    pdf_exception_reason: PdfExceptionReason | None = None
     attendees: list[AttendeeInput] = Field(default_factory=list)
     # 客户端幂等键：同一逻辑提交超时重试时复用，服务端按
     # (project_id, client_request_id) 去重并返回已创建的资料包。
@@ -60,7 +62,7 @@ class MeetingPackageUpdate(StrictRequestModel):
     title: str | SkipJsonSchema[None] = Field(default=None, min_length=1, max_length=300)
     meeting_date: date | SkipJsonSchema[None] = None
     notes: str | None = Field(default=None, max_length=4000)
-    pdf_exception_reason: str | None = Field(default=None, max_length=1000)
+    pdf_exception_reason: PdfExceptionReason | None = None
     retention_days: int | None = Field(default=None, ge=1, le=3650)
 
     @field_validator("title", "meeting_date", mode="before")
@@ -252,6 +254,11 @@ class ObservationReviewDraftRequest(ObservationUpdateRequest):
     platform: PlatformDraftSelection | None = None
 
 
+class EvidenceSourceSelection(StrictRequestModel):
+    version: int = Field(ge=1)
+    candidate_id: str = Field(min_length=1, max_length=64)
+
+
 class TaxonomyImportCommitRequest(StrictRequestModel):
     preview_token: str = Field(min_length=16, max_length=200)
     file_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -352,6 +359,8 @@ class OllamaIntentObservation(BaseModel):
     speaker_role: str | None = Field(default=None, max_length=100)
     speaker_organization: str | None = Field(default=None, max_length=200)
     quote: str = Field(min_length=1, max_length=4000)
+    source_ref: str | None = Field(default=None, max_length=64)
+    quote_occurrence: int | None = Field(default=None, strict=True)
     attitude_level: int | None = Field(default=None, ge=1, le=5)
     adoption_stage: AdoptionStage | None = None
     support_reason: str | None = Field(default=None, max_length=2000)

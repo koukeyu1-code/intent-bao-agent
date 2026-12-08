@@ -44,8 +44,12 @@ def _seed_dictionaries(pipeline):
 def _observation_intent(technology, function, quote="安排样机验证"):
     class OneObservation(FakeIntent):
         def analyze(self, context, output_budget=None):
+            matching = next((part for part in context.material_summaries if quote in part.get("content", "")), None)
+            if matching is None:
+                return {"observations": []}
             return {"observations": [{
                 "technology_id": technology.id, "quote": quote,
+                "source_ref": matching["source_ref"],
                 "attitude_level": 3, "confidence": 0.9,
                 "function_id": function.id,
             }]}

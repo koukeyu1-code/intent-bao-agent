@@ -82,12 +82,15 @@ import {
   createMeetingPackage,
   exportMeetingPackage,
   loadBootstrapDataset,
+  loadMeetingPackage,
   loadPackageTasks,
   loadSpeakerDetail,
   materialTypeForFile,
   mergeSpeakers,
+  needsPdfException,
   preflightTaxonomyExcel,
   runEvaluation,
+  savePdfExceptionReason,
   splitSpeaker,
   updateIntentReviewDraft,
   updateIntentStatus,
@@ -125,6 +128,7 @@ import {
   type PlatformTaxonomy,
 } from "./platform-taxonomy";
 import { canAccessView, resolveAuthorizedView } from "./view-permissions";
+import { EvidenceSourceReview } from "./evidence-source-review";
 import {
   assertIntentConfirmationEvidence,
   assertIntentReadyForSave,
@@ -204,18 +208,21 @@ type CompetitorProductGroup = {
   key: string;
   competitor: string;
   product: string;
-  customerProject: string;
-  items: CompetitiveIntentStatus[];
+  byFunction: Map<string, CompetitiveIntentStatus>;
 };
 type CompetitionComparisonRow = {
   key: string;
   customer: string;
   platform: string;
   customerProject: string;
-  ownItems: FormalIntentStatus[];
+  ownByFunction: Map<string, FormalIntentStatus>;
   competitorProducts: CompetitorProductGroup[];
+  functionNames: string[];
   competitorLeadFunctions: string[];
   ownLeadFunctions: string[];
+  equalFunctions: string[];
+  belowThresholdFunctions: string[];
+  missingFunctions: string[];
 };
 type DictionaryKey = keyof DictionaryCollection;
 type DictionaryFormValues = {
@@ -265,11 +272,10 @@ const todayForDateInput = () => {
   return localTime.toISOString().slice(0, 10);
 };
 
-const normalizeComparisonScope = (value: string) =>
-  value
-    .toLowerCase()
-    .replace(/产品平台|显示项目|英寸|项目/g, "")
-    .replace(/[^a-z0-9\u4e00-\u9fff]/g, "");
+const unknownComparisonNames = new Set([
+  "", "—", "-", "未知", "待确认", "未明确", "未指定", "客户待确认", "职能待确认",
+  "客户项目待确认", "项目待确认", "未知项目", "未指定项目", "尚无客户项目状态",
+]);
 
 const platformPathFor = (
   item: {
@@ -398,7 +404,7 @@ const pageMeta: Record<
     eyebrow: "MODEL EVALUATION",
     title: "模型评测",
     description:
-      "用金标准逐条比对AI原始输出，量化结构化准确率、证据可追溯率与未知误判率。",
+      "逐条核对模型预测的技术、职能、态度和采用阶段，查看缺失或无法定位的证据。",
   },
 };
 
@@ -1118,13 +1124,20 @@ function MeetingsPage({
 }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [detailId, setDetailId] = useState<string>();
+  const [exceptionDraft, setExceptionDraft] = useState<{ meetingId: string; version: number; text: string }>();
   const detail = meetings.find((item) => item.id === detailId);
-  const setDetail = (meeting?: MeetingPackage) => setDetailId(meeting?.id);
+  const setDetail = (meeting?: MeetingPackage) => {
+    setExceptionDraft(undefined);
+    setDetailId(meeting?.id);
+  };
   const [fileList, setFileList] = useState<UploadFile[]>([]);
+  const createNeedsException = needsPdfException(fileList.map((file) => materialTypeForFile(file.name)));
+  const detailNeedsException = detail && needsPdfException(detail.materials) && !detail.pdfExceptionReason?.trim();
   const [uploadStatuses, setUploadStatuses] = useState<
     Record<string, UploadState>
   >({});
   const [createdPackageId, setCreatedPackageId] = useState<string>();
+  const [createdExceptionReason, setCreatedExceptionReason] = useState("");
   // 同一创建弹窗会话的幂等键：超时重试复用，服务端去重防重复建包。
   const [createRequestId, setCreateRequestId] = useState<string>();
   const [createUncertain, setCreateUncertain] = useState(false);
@@ -1167,6 +1180,7 @@ function MeetingsPage({
   const resetCreateDialog = () => {
     setCreateOpen(false);
     setCreatedPackageId(undefined);
+    setCreatedExceptionReason("");
     setCreateRequestId(undefined);
     setCreateUncertain(false);
     setFileList([]);
@@ -1182,6 +1196,7 @@ function MeetingsPage({
     customer: string;
     date: string;
     dataClass: MeetingPackage["dataClass"];
+    pdfExceptionReason?: string;
     attendeeName?: string;
     attendeeRole?: string;
     attendeeOrganization?: string;
@@ -1204,9 +1219,12 @@ function MeetingsPage({
           (globalThis.crypto?.randomUUID?.() ??
             `pkg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
         setCreateRequestId(requestId);
-        const created = await createMeetingPackage(values, requestId);
+        const created = await createMeetingPackage({
+          ...values, pdfExceptionReason: createNeedsException ? values.pdfExceptionReason : undefined,
+        }, requestId);
         createdId = created.id;
         setCreatedPackageId(created.id);
+        setCreatedExceptionReason(created.pdf_exception_reason?.trim() ?? "");
       }
 
       const pendingIds = new Set(
@@ -1245,6 +1263,14 @@ function MeetingsPage({
         }
       }
 
+      // A retry can change the remaining uploads, e.g. removing a failed PDF.
+      if (createdPackageId && createNeedsException && !createdExceptionReason && values.pdfExceptionReason?.trim()) {
+        const latest = await loadMeetingPackage(createdId);
+        if (!latest.pdf_exception_reason?.trim()) {
+          await savePdfExceptionReason(createdId, latest.version, values.pdfExceptionReason);
+        }
+        setCreatedExceptionReason(latest.pdf_exception_reason?.trim() || values.pdfExceptionReason.trim());
+      }
       setSubmitStage("分析任务已进入后台队列，正在处理…");
       const analysis = await analyzeMeetingPackage(createdId);
       resetCreateDialog();
@@ -1430,10 +1456,15 @@ function MeetingsPage({
     },
   };
 
-  const triggerAnalysis = async (meetingId: string) => {
+  const triggerAnalysis = async (meeting: MeetingPackage) => {
+    const meetingId = meeting.id;
     setAnalysisBusyId(meetingId);
     try {
-      const result = await analyzeMeetingPackage(meetingId, true);
+      if (detailNeedsException) {
+        if (!exceptionDraft?.text.trim()) return;
+        await savePdfExceptionReason(meetingId, exceptionDraft.version, exceptionDraft.text);
+      }
+      const result = await analyzeMeetingPackage(meetingId, !detailNeedsException);
       setDetail(undefined);
       message.success(
         result.cancelled_runs
@@ -1447,6 +1478,17 @@ function MeetingsPage({
       });
     } catch (error) {
       showWriteError(error, "启动分析任务");
+      if (detailNeedsException) {
+        try {
+          const fresh = (await reloadDataset()).meetings.find((item) => item.id === meetingId);
+          const version = fresh?.version;
+          if (version != null) {
+            setExceptionDraft((draft) => draft?.meetingId === meetingId ? { ...draft, version } : draft);
+          }
+        } catch (refreshError) {
+          setRefreshError(refreshError instanceof Error ? refreshError.message : "资料包刷新失败");
+        }
+      }
     } finally {
       setAnalysisBusyId(undefined);
     }
@@ -1698,7 +1740,7 @@ function MeetingsPage({
             required
             help="使用服务端返回的真实资料包编号逐个上传；模型调用范围由后端按照数据属性和活动模型策略校验"
           >
-            <Upload.Dragger {...uploadProps}>
+            <Upload.Dragger {...uploadProps} disabled={submitting || createUncertain}>
               <p className="ant-upload-drag-icon"><InboxOutlined /></p>
               <p className="ant-upload-text">拖拽或点击选择会议材料</p>
               <p className="ant-upload-hint">
@@ -1706,6 +1748,13 @@ function MeetingsPage({
               </p>
             </Upload.Dragger>
           </Form.Item>
+          {createNeedsException && createdExceptionReason ? <p>已确认无 PDF 原因：{createdExceptionReason}</p> : createNeedsException ? (
+            <Form.Item name="pdfExceptionReason" label="负责人确认无会议 PDF 的原因" preserve={false}
+              rules={[{ required: true, whitespace: true, message: "请填写无 PDF 原因，或补充会议 PDF" }]}>
+              <Input.TextArea disabled={submitting || createUncertain} maxLength={1000} rows={2}
+                placeholder="例如：本次为电话交流，未使用演示材料" />
+            </Form.Item>
+          ) : null}
           <div className="modal-note">
             <SafetyCertificateOutlined />
             {createdPackageId
@@ -1734,6 +1783,8 @@ function MeetingsPage({
                 { key: "customer", label: "客户", children: detail.customer },
                 { key: "date", label: "会议日期", children: detail.date },
                 { key: "duration", label: "时长", children: detail.duration },
+                ...(detail.pdfExceptionReason?.trim()
+                  ? [{ key: "pdfException", label: "无会议 PDF 原因", children: detail.pdfExceptionReason }] : []),
                 {
                   key: "materials",
                   label: "材料",
@@ -1838,6 +1889,12 @@ function MeetingsPage({
                         </Tag>
                         </div>
                         {subText ? <p className="analysis-status-meta">{subText}</p> : null}
+                        {task.stage === "意向抽取" && analysisOutcome(liveRunTasks) === "completed" &&
+                          Number(task.result?.evidence_source_review_count) > 0 ? (
+                          <EvidenceSourceReview key={task.analysisRunId} runId={task.analysisRunId} packageVersion={detail.version} dictionaries={dictionaries}
+                            onSaved={() => { void reloadDataset().catch((error) =>
+                              setRefreshError(error instanceof Error ? error.message : "资料包刷新失败")); }} />
+                        ) : null}
                         {unrecognized.length ? (
                           <details className="analysis-status-meta">
                             <summary>查看 {unrecognized.length} 个未识别片段</summary>
@@ -1890,14 +1947,28 @@ function MeetingsPage({
                   {supplementBusyId === detail.id ? uploadProgressLabel(supplementPercent) : "补充会议材料"}
                 </Button>
               </Upload>
+              {detailNeedsException ? (
+                <div>
+                  <label htmlFor="meeting-pdf-exception">负责人确认无会议 PDF 的原因</label>
+                  <Input.TextArea id="meeting-pdf-exception" maxLength={1000} rows={2}
+                    disabled={Boolean(analysisBusyId) || detail.version == null}
+                    value={exceptionDraft?.text ?? ""}
+                    placeholder="填写原因后可直接使用已上传的录音或转写稿"
+                    onChange={(event) => {
+                      if (detail.version != null) setExceptionDraft({
+                        meetingId: detail.id, version: exceptionDraft?.version ?? detail.version, text: event.target.value,
+                      });
+                    }} />
+                </div>
+              ) : null}
               <Button
                 type="primary"
                 icon={<PlayCircleOutlined />}
                 loading={analysisBusyId === detail.id}
-                disabled={!detail.materials.length}
-                onClick={() => void triggerAnalysis(detail.id)}
+                disabled={!detail.materials.length || Boolean(detailNeedsException && !exceptionDraft?.text.trim())}
+                onClick={() => void triggerAnalysis(detail)}
               >
-                启动／重跑AI分析
+                {detailNeedsException ? "确认无 PDF 并启动分析" : "启动／重跑AI分析"}
               </Button>
               {detail.status === "分析中" ? (
                 <Button
@@ -2454,6 +2525,7 @@ function EvaluationPage({
 
   const fillFromAiDraft = () => {
     if (!meetingObservations.length) return;
+    setReport(undefined);
     setGoldenText(
       meetingObservations
         .map((item) => {
@@ -2480,6 +2552,7 @@ function EvaluationPage({
         return;
       }
       setBusy(true);
+      setReport(undefined);
       const result = await runEvaluation(selectedMeetingId, golden);
       setReport(result.evaluation);
       message.success("评测完成");
@@ -2494,19 +2567,31 @@ function EvaluationPage({
     value === null || value === undefined
       ? "—"
       : `${(value * 100).toFixed(1)}%`;
+  const evaluationFields = {
+    technology_id: "技术", function_id: "职能", attitude_level: "态度", adoption_stage: "采用阶段",
+  } as const;
+  const displayField = (field: keyof typeof evaluationFields, value?: string | number | null) => {
+    if (value == null) return field === "attitude_level" ? "未知" : "未填写";
+    if (field === "technology_id" || field === "function_id") {
+      const entries = field === "technology_id" ? dictionaries.technologies : dictionaries.functions;
+      return entries.find((entry) => entry.id === value)?.name ?? value;
+    }
+    return value;
+  };
 
   return (
     <div className="page-stack">
       <div className="page-toolbar">
         <div>
           <Tag color="blue">金标准评测</Tag>
-          <span>比对AI原始输出与人工标注，指标不随人工修正变化</span>
+          <span>按引文逐条比对 AI 原始预测与人工金标准</span>
         </div>
         <Space wrap>
           <Select
             style={{ minWidth: 280 }}
             placeholder="选择会议资料包"
             value={selectedMeetingId}
+            disabled={busy}
             onChange={(value) => {
               setSelectedMeetingId(value);
               setReport(undefined);
@@ -2523,19 +2608,23 @@ function EvaluationPage({
       <div className="evaluation-grid">
         <Card className="content-card" title="金标准输入">
           <Paragraph type="secondary">
-            每行一条记录，字段用 Tab 分隔：原文引用、技术ID、职能ID（可空）、态度档位（1–5，空表示未知）、采用阶段（可空）。原文中含 Tab 或换行时，请用双引号括起；原文中的双引号写成两个双引号。
+            每行依次填写引文、技术 ID、职能 ID、态度档位和采用阶段，用 Tab 分隔。职能和阶段可留空，态度填 1–5 或留空表示未知。含 Tab 或换行的引文用双引号括起，内部双引号写两次。使用模板时，请先对照会议材料独立核对。
           </Paragraph>
           <Button
             size="small"
             icon={<FileSearchOutlined />}
-            disabled={!meetingObservations.length}
+            disabled={busy || !meetingObservations.length}
             onClick={fillFromAiDraft}
           >
             从当前意向生成待标注模板
           </Button>
           <Input.TextArea
             value={goldenText}
-            onChange={(event) => setGoldenText(event.target.value)}
+            disabled={busy}
+            onChange={(event) => {
+              setGoldenText(event.target.value);
+              setReport(undefined);
+            }}
             rows={10}
             placeholder={
               "原文引用\ttech-mini-led\tfunction-product\t5\t样品／技术验证"
@@ -2558,7 +2647,7 @@ function EvaluationPage({
           {report ? (
             <>
               <Paragraph type="secondary">
-                默认评测最近成功的分析批次；模板需独立核对后作为金标准。
+                每条预测最多匹配一条金标准。四字段准确率按技术、职能、态度和采用阶段全部一致的金标占比计算。
               </Paragraph>
               <Descriptions column={2} size="small" bordered>
                 <Descriptions.Item label="分析批次" span={2}>
@@ -2567,20 +2656,46 @@ function EvaluationPage({
                 <Descriptions.Item label="金标准总数">
                   {report.total}
                 </Descriptions.Item>
-                <Descriptions.Item label="完全一致">
+                <Descriptions.Item label="可评测预测数">
+                  {report.predicted_total}
+                </Descriptions.Item>
+                <Descriptions.Item label="已匹配金标">
+                  {report.matched}
+                </Descriptions.Item>
+                <Descriptions.Item label="四项字段全对">
                   {report.correct}
                 </Descriptions.Item>
-                <Descriptions.Item label="结构化准确率">
+                <Descriptions.Item label="四字段准确率">
                   {rate(report.structured_accuracy)}
                 </Descriptions.Item>
-                <Descriptions.Item label="证据可追溯率">
-                  {rate(report.traceable_rate)}
+                <Descriptions.Item label="已匹配但字段有误">
+                  {report.mismatched}
                 </Descriptions.Item>
+                <Descriptions.Item label="漏检金标">
+                  {report.missed}
+                </Descriptions.Item>
+                <Descriptions.Item label="多抽预测">
+                  {report.extra}（其中 {report.extra_duplicates} 条引文及四字段重复）
+                </Descriptions.Item>
+                <Descriptions.Item label="自动证据链覆盖率" span={2}>
+                  {rate(report.traceable_rate)}（{report.traceable} / {report.total} 条金标）
+                </Descriptions.Item>
+                <Descriptions.Item label="人工选源后可追溯">
+                  {report.manual_traceable}
+                </Descriptions.Item>
+                <Descriptions.Item label="待人工选择来源">
+                  {report.pending_source_review}
+                </Descriptions.Item>
+                <Descriptions.Item label="已匹配但证据无效">
+                  {report.untraceable}
+                </Descriptions.Item>
+                {report.unscorable_outputs > 0 ? (
+                  <Descriptions.Item label="缺少字段，无法评测的模型输出">
+                    {report.unscorable_outputs}
+                  </Descriptions.Item>
+                ) : null}
                 <Descriptions.Item label="未知样本数">
                   {report.unknown_total}
-                </Descriptions.Item>
-                <Descriptions.Item label="漏检样本数">
-                  {report.missed}
                 </Descriptions.Item>
                 <Descriptions.Item label="未知样本漏检数">
                   {report.unknown_missed}
@@ -2606,16 +2721,23 @@ function EvaluationPage({
               </Paragraph>
               {report.error_count > 0 ? (
                 <>
-                  <Divider plain>错例明细（{report.error_count}）</Divider>
+                  <Divider plain>差异明细（显示 {Math.min(report.errors.length, 20)} / {report.error_count}）</Divider>
                   {report.errors.slice(0, 20).map((error, index) => (
                     <div className="eval-error-item" key={index}>
-                      <strong>{String(error.quote ?? "")}</strong>
-                      <span>{String(error.error ?? "")}</span>
+                      <strong>{error.quote}</strong>
+                      <span>{error.error}</span>
+                      {error.model && (Object.keys(evaluationFields) as Array<keyof typeof evaluationFields>)
+                        .filter((field) => error[field] !== error.model?.[field])
+                        .map((field) => <small key={field}>
+                          {evaluationFields[field]}　金标「{displayField(field, error[field])}」 · 预测「{displayField(field, error.model?.[field])}」
+                        </small>)}
+                      {error.evidence_reason && error.evidence_reason !== error.error
+                        ? <span>{String(error.evidence_reason)}</span> : null}
                     </div>
                   ))}
                 </>
               ) : (
-                <Empty description="没有错例，全部金标准记录一致" />
+                <Empty description="本次评测未发现差异" />
               )}
             </>
           ) : (
@@ -2627,7 +2749,7 @@ function EvaluationPage({
   );
 }
 
-function InsightsPage({
+export function InsightsPage({
   intents,
   evidence,
   taxonomy,
@@ -2642,7 +2764,7 @@ function InsightsPage({
   onEvidence: OpenEvidence;
   reloadDataset: ReloadDataset;
 }) {
-  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
   const [statusFilter, setStatusFilter] = useState<"全部" | IntentStatus>("全部");
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<IntentObservation | undefined>();
@@ -2705,15 +2827,7 @@ function InsightsPage({
         : intents,
     [intents, meetingByEvidence, meetingId],
   );
-  const scopedIntentIds = useMemo(
-    () => new Set(scopedIntents.map((item) => item.id)),
-    [scopedIntents],
-  );
-  const selectedScopedRowKeys = selectedRowKeys.filter((key) =>
-    scopedIntentIds.has(String(key)),
-  );
-
-  const filtered = scopedIntents.filter((item) => {
+  const filtered = useMemo(() => scopedIntents.filter((item) => {
     const matchesStatus =
       statusFilter === "全部" ? true : item.status === statusFilter;
     const haystack = [
@@ -2726,7 +2840,21 @@ function InsightsPage({
       .join(" ")
       .toLowerCase();
     return matchesStatus && haystack.includes(query.toLowerCase());
-  });
+  }), [scopedIntents, query, statusFilter]);
+  const selectableIntents = useMemo(
+    () => filtered.filter((item) => item.status !== "已确认"),
+    [filtered],
+  );
+  const selectableIds = useMemo(
+    () => new Set(selectableIntents.map((item) => item.id)),
+    [selectableIntents],
+  );
+  // Keep selections across pages of the same results. Once hidden or confirmed,
+  // a row must be selected again even if a later filter brings it back.
+  const selectedFilteredIds = selectedRowKeys.filter((id) => selectableIds.has(id));
+  if (selectedFilteredIds.length < selectedRowKeys.length) {
+    setSelectedRowKeys(selectedFilteredIds);
+  }
 
   const applyAction = useCallback(
     async (
@@ -2735,10 +2863,12 @@ function InsightsPage({
       manualReview?: { version: number; note: string },
     ) => {
       if (writeInFlight.current) return;
-      const { targets, missingIds } = resolveRequestedItems(scopedIntents, ids);
+      const { targets, missingIds } = resolveRequestedItems(
+        manualReview ? scopedIntents : selectableIntents, ids,
+      );
       if (!targets.length) {
         setSelectedRowKeys([]);
-        message.warning("所选意向已不在当前资料包中，请重新选择");
+        message.warning("所选意向已不在当前可操作范围内，请重新选择");
         return;
       }
       let preparedNote: string | undefined;
@@ -2810,7 +2940,7 @@ function InsightsPage({
           );
         } else if (missingIds.length) {
           message.warning(
-            `${actionMessage}；另有 ${missingIds.length} 条已离开当前资料包，未执行写入`,
+            `${actionMessage}；另有 ${missingIds.length} 条已不在当前可操作范围内，未执行写入`,
           );
         } else {
           message.success(actionMessage);
@@ -2824,7 +2954,7 @@ function InsightsPage({
         setActiveWriteAction(undefined);
       }
     },
-    [evidenceById, reloadDataset, scopedIntents],
+    [evidenceById, reloadDataset, scopedIntents, selectableIntents],
   );
 
   const openConfirmationReview = (item: IntentObservation) => {
@@ -3057,43 +3187,28 @@ function InsightsPage({
           </Space>
           <Space wrap>
             <span className="selected-count">
-              已选 {selectedScopedRowKeys.length} 条
+              已选 {selectedFilteredIds.length} 条
             </span>
             <Button
               loading={activeWriteAction === "return"}
-              disabled={!selectedScopedRowKeys.length || Boolean(activeWriteAction)}
-              onClick={() =>
-                void applyAction(
-                  selectedScopedRowKeys.map(String),
-                  "return",
-                )
-              }
+              disabled={!selectedFilteredIds.length || Boolean(activeWriteAction)}
+              onClick={() => void applyAction(selectedFilteredIds, "return")}
             >
               退回补充
             </Button>
             <Button
               loading={activeWriteAction === "unknown"}
-              disabled={!selectedScopedRowKeys.length || Boolean(activeWriteAction)}
-              onClick={() =>
-                void applyAction(
-                  selectedScopedRowKeys.map(String),
-                  "unknown",
-                )
-              }
+              disabled={!selectedFilteredIds.length || Boolean(activeWriteAction)}
+              onClick={() => void applyAction(selectedFilteredIds, "unknown")}
             >
               无法判断
             </Button>
             <Button
               type="primary"
               loading={activeWriteAction === "confirm"}
-              disabled={!selectedScopedRowKeys.length || Boolean(activeWriteAction)}
+              disabled={!selectedFilteredIds.length || Boolean(activeWriteAction)}
               icon={<CheckCircleOutlined />}
-              onClick={() =>
-                void applyAction(
-                  selectedScopedRowKeys.map(String),
-                  "confirm",
-                )
-              }
+              onClick={() => void applyAction(selectedFilteredIds, "confirm")}
             >
               批量确认
             </Button>
@@ -3103,8 +3218,8 @@ function InsightsPage({
           rowKey="id"
           tableLayout="fixed"
           rowSelection={{
-            selectedRowKeys: selectedScopedRowKeys,
-            onChange: setSelectedRowKeys,
+            selectedRowKeys: selectedFilteredIds,
+            onChange: (keys) => setSelectedRowKeys(keys.map(String)),
             getCheckboxProps: (record) => ({
               disabled:
                 record.status === "已确认" || Boolean(activeWriteAction),
@@ -3613,7 +3728,7 @@ function TechnologyPage({
   );
 }
 
-function CompetitionPage({
+export function CompetitionPage({
   intents,
   competitiveIntents,
   dictionaries,
@@ -3701,119 +3816,93 @@ function CompetitionPage({
       customer: string;
       platform: string;
       customerProject: string;
-      ownItems: FormalIntentStatus[];
+      ownByFunction: Map<string, FormalIntentStatus>;
       productMap: Map<string, CompetitorProductGroup>;
     };
     const rows = new Map<string, DraftRow>();
-    const ownByCustomerPlatform = new Map<string, FormalIntentStatus[]>();
-    for (const item of ownScoped) {
-      if (!item.platformLeafId) continue;
-      const lookupKey = `${item.customer}|${item.platformLeafId}`;
-      const matches = ownByCustomerPlatform.get(lookupKey) ?? [];
-      matches.push(item);
-      ownByCustomerPlatform.set(lookupKey, matches);
-    }
-    const ensureRow = (
-      customer: string,
-      platform: string,
-      customerProject: string,
-    ) => {
-      const key = `${customer}|${platform}|${customerProject}`;
-      const existing = rows.get(key);
-      if (existing) return existing;
-      const created: DraftRow = {
-        key,
-        customer,
-        platform,
-        customerProject,
-        ownItems: [],
-        productMap: new Map(),
+    const activeLeafIds = new Set(cascadeModel.matchingLeaves.map((leaf) => leaf.id));
+    const ensureRow = (item: FormalIntentStatus | CompetitiveIntentStatus, side: "own" | "competitor") => {
+      const customer = item.customer?.trim() ?? "";
+      const project = item.customerProject?.trim() ?? "";
+      const leafId = item.platformLeafId;
+      const customerMatches = dictionaries.customers.filter((entry) => entry.name.trim() === customer);
+      const projectMatches = dictionaries.projects.filter((entry) =>
+        entry.name.trim() === project && (!entry.parentIds?.length || !customerMatches.length ||
+          entry.parentIds.includes(customerMatches[0].id)),
+      );
+      const comparable = !unknownComparisonNames.has(customer) && !unknownComparisonNames.has(project)
+        && customerMatches.length <= 1 && projectMatches.length <= 1
+        && leafId && activeLeafIds.has(leafId)
+        && item.platformMappingStatus !== "legacy_pending" && item.platformMappingStatus !== "unmapped";
+      // Keep incomplete scopes visible on their own side. Matching display
+      // labels are insufficient when the project or concrete platform is unknown.
+      const key = comparable
+        ? JSON.stringify([customer, leafId, project])
+        : JSON.stringify([side, customer, leafId, item.platform, project]);
+      const prior = rows.get(key);
+      if (prior) return prior;
+      const row: DraftRow = {
+        key, customer, platform: item.platform, customerProject: project || "客户项目待确认",
+        ownByFunction: new Map(), productMap: new Map(),
       };
-      rows.set(key, created);
-      return created;
+      rows.set(key, row);
+      return row;
     };
 
     for (const item of ownScoped) {
-      ensureRow(
-        item.customer,
-        item.platform,
-        item.customerProject,
-      ).ownItems.push(item);
+      if (!item.isCurrent) continue;
+      const row = ensureRow(item, "own");
+      const prior = row.ownByFunction.get(item.functionName);
+      if (!prior || latestFormalStatus([prior, item]) === item) row.ownByFunction.set(item.functionName, item);
     }
     for (const item of competitorScoped) {
-      const lookupKey = `${item.customer}|${item.platformLeafId}`;
-      const candidates = ownByCustomerPlatform.get(lookupKey) ?? [];
-      const exactProject = candidates.find(
-        (candidate) =>
-          normalizeComparisonScope(candidate.customerProject) ===
-          normalizeComparisonScope(item.customerProject),
-      );
-      const candidateProjects = new Set(
-        candidates.map((candidate) => candidate.customerProject),
-      );
-      const mappedOwnScope =
-        exactProject ??
-        (candidateProjects.size === 1 ? candidates[0] : undefined);
-      const row = ensureRow(
-        item.customer,
-        mappedOwnScope?.platform ?? item.platform,
-        mappedOwnScope?.customerProject ?? item.customerProject,
-      );
-      const productKey = `${item.competitor}|${item.product}`;
-      const product = row.productMap.get(productKey) ?? {
-        key: productKey,
-        competitor: item.competitor,
-        product: item.product,
-        customerProject: item.customerProject,
-        items: [],
-      };
-      product.items.push(item);
-      row.productMap.set(productKey, product);
+      const row = ensureRow(item, "competitor");
+      const key = JSON.stringify([item.competitor, item.product]);
+      let product = row.productMap.get(key);
+      if (!product) {
+        product = { key, competitor: item.competitor, product: item.product, byFunction: new Map() };
+        row.productMap.set(key, product);
+      }
+      const prior = product.byFunction.get(item.functionName);
+      if (!prior || item.updatedAt > prior.updatedAt) product.byFunction.set(item.functionName, item);
     }
 
     return Array.from(rows.values())
       .map((row) => {
         const competitorProducts = Array.from(row.productMap.values());
-        const ownByFunction = new Map(
-          row.ownItems.map((item) => [item.functionName, item]),
-        );
-        const competitorByFunction = new Map<string, number>();
+        const competitorAttitudes = new Map<string, number | null>();
         for (const product of competitorProducts) {
-          for (const item of product.items) {
-            competitorByFunction.set(
-              item.functionName,
-              Math.max(
-                competitorByFunction.get(item.functionName) ?? 0,
-                item.attitude ?? 0,
-              ),
-            );
+          for (const [name, item] of product.byFunction) {
+            const prior = competitorAttitudes.get(name);
+            if (prior == null || (item.attitude != null && item.attitude > prior)) {
+              competitorAttitudes.set(name, item.attitude);
+            }
           }
         }
-        const competitorLeadFunctions = FUNCTION_ORDER.filter(
-          (functionName) => {
-            const competitorAttitude =
-              competitorByFunction.get(functionName) ?? 0;
-            const ownAttitude =
-              ownByFunction.get(functionName)?.attitude ?? 0;
-            return competitorAttitude >= 4 && competitorAttitude > ownAttitude;
-          },
-        );
-        const ownLeadFunctions = FUNCTION_ORDER.filter((functionName) => {
-          const competitorAttitude =
-            competitorByFunction.get(functionName) ?? 0;
-          const ownAttitude =
-            ownByFunction.get(functionName)?.attitude ?? 0;
-          return ownAttitude >= 4 && ownAttitude > competitorAttitude;
-        });
+        const coveredNames = [...row.ownByFunction.keys(), ...competitorAttitudes.keys()]
+          .filter((name) => !unknownComparisonNames.has(name?.trim() ?? ""));
+        const functionNames = Array.from(new Set([...FUNCTION_ORDER, ...coveredNames]));
+        const competitorLeadFunctions: string[] = [];
+        const ownLeadFunctions: string[] = [];
+        const equalFunctions: string[] = [];
+        const belowThresholdFunctions: string[] = [];
+        const missingFunctions: string[] = [];
+        for (const name of functionNames) {
+          const own = row.ownByFunction.get(name);
+          if (!own && !competitorAttitudes.has(name)) continue;
+          const ours = own?.attitude;
+          const theirs = competitorAttitudes.get(name);
+          if (ours == null || theirs == null) missingFunctions.push(name);
+          else if (ours === theirs) equalFunctions.push(name);
+          else if (ours >= 4 && ours > theirs) ownLeadFunctions.push(name);
+          else if (theirs >= 4 && theirs > ours) competitorLeadFunctions.push(name);
+          else belowThresholdFunctions.push(name);
+        }
+        if (!coveredNames.length) missingFunctions.push("职能待确认");
         return {
-          key: row.key,
-          customer: row.customer,
-          platform: row.platform,
-          customerProject: row.customerProject,
-          ownItems: row.ownItems,
-          competitorProducts,
-          competitorLeadFunctions,
-          ownLeadFunctions,
+          key: row.key, customer: row.customer, platform: row.platform, customerProject: row.customerProject,
+          ownByFunction: row.ownByFunction, competitorProducts, functionNames,
+          competitorLeadFunctions, ownLeadFunctions, equalFunctions, belowThresholdFunctions, missingFunctions,
         };
       })
       .sort((left, right) => {
@@ -3823,13 +3912,13 @@ function CompetitionPage({
         const rightOrder = rightCustomer < 0 ? Number.MAX_SAFE_INTEGER : rightCustomer;
         return leftOrder - rightOrder || left.platform.localeCompare(right.platform);
       });
-  }, [competitorScoped, customerOrder, ownScoped]);
+  }, [cascadeModel.matchingLeaves, competitorScoped, customerOrder, dictionaries.customers, dictionaries.projects, ownScoped]);
 
   const competitorProductCount = useMemo(
     () =>
       new Set(
         competitorScoped.map(
-          (item) => `${item.competitor}|${item.product}`,
+          (item) => JSON.stringify([item.competitor, item.product]),
         ),
       ).size,
     [competitorScoped],
@@ -3890,7 +3979,7 @@ function CompetitionPage({
         <div className="competition-principle">
           <SafetyCertificateOutlined />
           <span>
-            我方仅使用人工确认正式状态；竞品区为脱敏模拟情报，用于验证对比结构，后续需接入授权来源并保留出处。
+            我方仅使用人工确认正式状态。竞品区为脱敏模拟情报。同一项目有多个竞品时，按职能取已有记录的最高态度进行对照。
           </span>
         </div>
         {comparisonRows.length ? (
@@ -3906,9 +3995,6 @@ function CompetitionPage({
               </thead>
               <tbody>
                 {comparisonRows.map((row) => {
-                  const ownByFunction = new Map(
-                    row.ownItems.map((item) => [item.functionName, item]),
-                  );
                   return (
                     <tr key={row.key}>
                       <th>
@@ -3925,8 +4011,8 @@ function CompetitionPage({
                             <strong>{technology}</strong>
                           </div>
                           <div className="function-attitude-grid">
-                            {FUNCTION_ORDER.map((functionName) => {
-                              const item = ownByFunction.get(functionName);
+                            {row.functionNames.map((functionName) => {
+                              const item = row.ownByFunction.get(functionName);
                               return (
                                 <button
                                   type="button"
@@ -3961,13 +4047,7 @@ function CompetitionPage({
                         {row.competitorProducts.length ? (
                           <div className="competitor-product-list">
                             {row.competitorProducts.map((product) => {
-                              const byFunction = new Map(
-                                product.items.map((item) => [
-                                  item.functionName,
-                                  item,
-                                ]),
-                              );
-                              const anchor = product.items[0];
+                              const anchor = product.byFunction.values().next().value;
                               return (
                                 <article
                                   className="comparison-side comparison-side--competitor"
@@ -3980,8 +4060,8 @@ function CompetitionPage({
                                     <strong>{product.product}</strong>
                                   </div>
                                   <div className="function-attitude-grid">
-                                    {FUNCTION_ORDER.map((functionName) => {
-                                      const item = byFunction.get(functionName);
+                                    {row.functionNames.map((functionName) => {
+                                      const item = product.byFunction.get(functionName);
                                       return (
                                         <div
                                           className="function-attitude-item"
@@ -4035,12 +4115,14 @@ function CompetitionPage({
                               </span>
                             </div>
                           ) : null}
-                          {!row.competitorLeadFunctions.length &&
-                          !row.ownLeadFunctions.length ? (
-                            <div>
-                              <Tag>信号接近</Tag>
-                              <span>继续补齐职能证据与最新变化</span>
-                            </div>
+                          {row.equalFunctions.length ? (
+                            <div><Tag>态度相同</Tag><span>{row.equalFunctions.join("、")}</span></div>
+                          ) : null}
+                          {row.belowThresholdFunctions.length ? (
+                            <div><Tag>均未达强支持</Tag><span>{row.belowThresholdFunctions.join("、")}</span></div>
+                          ) : null}
+                          {row.missingFunctions.length ? (
+                            <div><Tag>缺少对照证据</Tag><span>{row.missingFunctions.join("、")}</span></div>
                           ) : null}
                         </div>
                       </td>

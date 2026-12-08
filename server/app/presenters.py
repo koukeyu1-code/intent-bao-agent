@@ -937,6 +937,8 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
                 "date": iso(package.meeting_date),
                 "owner": "产品企划组",
                 "duration": "待补充",
+                "version": package.version,
+                "pdfExceptionReason": package.pdf_exception_reason,
                 "materials": [
                     material_map[file.material_type]
                     for file in files

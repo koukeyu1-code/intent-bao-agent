@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import { access, readFile } from "node:fs/promises";
 import test from "node:test";
+import * as platformTaxonomy from "../app/platform-taxonomy.ts";
+import * as workflowGuards from "../app/workflow-guards.ts";
+import * as appTypes from "../app/types.ts";
+import { componentHarness, elements, loadModule, renderedText } from "./helpers/component-harness.mjs";
 import {
   ADOPTION_STAGE_ORDER,
   assertConfirmedStage,
   buildIntentConfirmPayload,
   computeOverviewMetrics,
   groupFormalIntentsByScope,
+  latestFormalStatus,
   resolveEvidenceDecision,
 } from "../app/intent-view-models.ts";
 
@@ -158,11 +163,6 @@ test("groups navigation and keeps competitive intelligence separate from formal 
   );
   assert.match(
     appSource,
-    /const key = `\$\{customer\}\|\$\{platform\}\|\$\{customerProject\}`/,
-    "competitive rows must align on customer, platform, and project",
-  );
-  assert.match(
-    appSource,
     /const mappedTechnologyCompetitors = useMemo[\s\S]{0,900}requireConcretePlatform: true/,
     "competition statistics must first exclude records without a concrete leaf mapping",
   );
@@ -175,11 +175,6 @@ test("groups navigation and keeps competitive intelligence separate from formal 
     appSource,
     /technologyCompetitorCount - mappedTechnologyCompetitors\.length/,
     "the unmapped count must be calculated at technology scope rather than from the active leaf filter",
-  );
-  assert.ok(
-    (appSource.match(/`\$\{item\.customer\}\|\$\{item\.platformLeafId\}`/g) ?? [])
-      .length >= 2,
-    "own and competitor records must associate by stable platform leaf id",
   );
   assert.match(appSource, /竞品区为脱敏模拟情报/);
   assert.match(appSource, /item\?\.attitude \?\? null/);
@@ -308,7 +303,7 @@ test("keeps P0 planning views on formal statuses and persists workflow actions",
     "formal competitor comparisons must exclude records without a concrete platform mapping",
   );
 
-  const createIndex = appSource.indexOf("createMeetingPackage(values, requestId)");
+  const createIndex = appSource.indexOf("const created = await createMeetingPackage(");
   const uploadIndex = appSource.indexOf(
     "uploadMeetingMaterial(createdId, selected as File,",
   );
@@ -319,11 +314,8 @@ test("keeps P0 planning views on formal statuses and persists workflow actions",
     createIndex >= 0 && uploadIndex > createIndex && analyzeIndex > uploadIndex,
     "meeting workflow must create, upload with the returned id, then analyze",
   );
-  assert.match(
-    appSource,
-    /createdPackageId[\s\S]{0,1200}pendingUploadIds/,
-    "meeting retry must reuse the created package and skip uploaded files",
-  );
+  assert.ok(appSource.includes('let createdId = createdPackageId ?? ""'));
+  assert.match(appSource.slice(createIndex, uploadIndex), /pendingUploadIds\(/);
   assert.doesNotMatch(appSource, /MTG-DEMO/);
   assert.match(
     apiSource,
@@ -376,7 +368,7 @@ test("keeps P0 planning views on formal statuses and persists workflow actions",
   );
   assert.match(
     appSource,
-    /disabled=\{!detail\.materials\.length\}/,
+    /disabled=\{!detail\.materials\.length\s*\|\|/,
     "the frontend only checks that material exists; the server owns model policy",
   );
   assert.doesNotMatch(
@@ -449,8 +441,140 @@ test("wires human review and client guards before workflow persistence", async (
       suggestionWriteIndex > platformValidationIndex,
     "review fields and the full platform path must be validated before the atomic edit request",
   );
-  assert.match(appSource, /resolveRequestedItems\(scopedIntents, ids\)/);
   assert.match(appSource, /summarizeSettledWrites\(persistenceResults\)/);
+});
+
+async function loadWorkspacePages(harness, api = {}) {
+  const antd = new Proxy({ message: { success() {}, warning() {}, error() {} } }, {
+    get: (components, name) => components[name] ?? String(name),
+  });
+  return loadModule("../../app/intent-bao-app.tsx", {
+    react: harness.hooks, antd, "@ant-design/icons": {}, "./api-client": api,
+    "./platform-taxonomy": platformTaxonomy, "./workflow-guards": workflowGuards, "./types": appTypes,
+    "./analysis-progress": {}, "./intent-view-models": { latestFormalStatus }, "./evaluation-tsv": {},
+    "./model-settings-page": {}, "./login-gate": {}, "./platform-cascade-select": {}, "./view-permissions": {}, "./evidence-source-review": {},
+  });
+}
+
+test("竞争看板只比较同客户、技术、有效平台、明确项目和职能的已知态度", async () => {
+  const harness = componentHarness();
+  const { CompetitionPage } = await loadWorkspacePages(harness);
+  const base = { customer: "客户甲", technologyId: "t", customerProject: "项目甲", functionName: "采购",
+    platform: "同名规格", platformMappingStatus: "mapped", platformLeafId: "leaf", level2ValueId: "s", level3ValueId: "r" };
+  const own = (name, attitude, extra) => ({ ...base, functionName: name, attitude, isCurrent: true, ...extra });
+  const rival = (name, attitude, extra) => ({ ...base, functionName: name, attitude,
+    competitor: "竞品甲", product: "型号甲", updatedAt: "2026-12-01", ...extra });
+  const taxonomy = { technologies: [{ id: "t", name: "本技术", levels: [
+    { level: 2, name: "尺寸", values: [{ id: "s", name: "27" }] },
+    { level: 3, name: "刷新率", values: [{ id: "r", name: "180" }, { id: "r2", name: "240" }] },
+  ], leaves: [
+    { id: "leaf", level2ValueId: "s", level3ValueId: "r" },
+    { id: "leaf2", level2ValueId: "s", level3ValueId: "r2" },
+    { id: "retired", level2ValueId: "s", level3ValueId: "r", status: "inactive" },
+  ] }] };
+  const draw = (intents, competitiveIntents, dictionaries = { customers: [], projects: [] }) => {
+    const nodes = elements(harness.render(CompetitionPage, { intents, competitiveIntents, dictionaries, taxonomy, onEvidence() {} }));
+    const notes = nodes.filter((node) => node.props.className === "competition-insight").map(renderedText);
+    const summary = renderedText(nodes.find((node) => node.props.className === "competition-summary-strip"));
+    return { notes, summary };
+  };
+  const a = own("采购", 5), b = rival("采购", 3);
+  const incomplete = [
+    [[a], []], [[], [b]], [[own("采购", null)], [b]], [[a], [rival("采购", null)]],
+    [[a], [rival("采购", 4, { customer: "客户乙" })]], [[a], [rival("采购", 4, { technologyId: "other" })]],
+    [[a], [rival("采购", 4, { customerProject: "甲" })]],
+    [[own("采购", 5, { customerProject: "客户项目待确认" })], [rival("采购", 4, { customerProject: "客户项目待确认" })]],
+    [[own("采购", 5, { customerProject: undefined })], [rival("采购", 4, { customerProject: "" })]],
+    [[a], [rival("采购", 3, { platformLeafId: "leaf2", level3ValueId: "r2" })]],
+    [[own("采购", 5, { platformMappingStatus: "unmapped" })], [b]],
+    [[own("采购", 5, { platformLeafId: "retired" })], [rival("采购", 4, { platformLeafId: "retired" })]],
+  ];
+  for (const [ours, theirs] of incomplete) {
+    const { notes, summary } = draw(ours, theirs);
+    assert.ok(notes.length > 0 && notes.every((note) => note.includes("缺少对照证据")));
+    assert.match(summary, /竞品较强职能点0我方较强职能点0/);
+    assert.doesNotMatch(notes.join(""), /态度相同|我方较强|竞品较强/);
+  }
+  for (const dictionaries of [
+    { customers: [{ id: "c1", name: "客户甲" }, { id: "c2", name: "客户甲" }], projects: [] },
+    { customers: [{ id: "c1", name: "客户甲" }], projects: [
+      { id: "p1", name: "项目甲", parentIds: ["c1"] }, { id: "p2", name: "项目甲", parentIds: ["c1"] },
+    ] },
+  ]) assert.match(draw([a], [b], dictionaries).summary, /竞品较强职能点0我方较强职能点0/);
+  const mixed = draw(
+    [a, own("品质", 1), own("PM", 3), own("产品", 2), own("开发", null), own("售后", 5)],
+    [rival("采购", 1, { platform: "旧显示名" }), rival("采购", 4, { product: "型号乙" }),
+      rival("品质", 4), rival("PM", 3), rival("产品", 1), rival("开发", 5)],
+  );
+  assert.equal(mixed.notes.length, 1);
+  assert.match(mixed.summary, /竞品较强职能点1我方较强职能点1/);
+  for (const signal of ["竞品较强品质", "我方较强采购", "态度相同PM", "均未达强支持产品", "缺少对照证据开发、售后"]) {
+    assert.ok(mixed.notes[0].includes(signal), mixed.notes[0]);
+  }
+  assert.match(draw([a], [rival("采购", 5), rival("采购", null, { updatedAt: "2026-12-02" })]).notes[0], /缺少对照证据/);
+  assert.match(draw([a], [rival("采购", 2), rival("采购", 5, { product: "另一型号" })]).notes[0], /态度相同/);
+});
+
+test("确认页三个批量按钮只写入筛选后仍可勾选的意向，并保留同一筛选内的跨页选择", async (t) => {
+  for (const [label, action] of [["退回补充", "return"], ["无法判断", "unknown"], ["批量确认", "confirm"]]) {
+    await t.test(label, async () => {
+      const harness = componentHarness();
+      const writes = [];
+      const { InsightsPage } = await loadWorkspacePages(harness, {
+        updateIntentStatus: async (item, operation) => writes.push([item.id, operation]),
+      });
+      const intents = Array.from({ length: 12 }, (_, index) => ({
+        id: `row-${index}`, evidenceId: `source-${index}`, version: 1,
+        customer: index === 8 ? "客户乙" : "客户甲", status: index === 9 ? "退回补充" : "待确认",
+        meetingId: index === 10 ? "meeting-b" : "meeting-a",
+        technology: "三模", platform: "27QHD", functionName: "采购", blocker: "交期",
+        confidence: 0.95, identityConfirmed: true, conflict: false, attitude: 4, adoptionStage: "内部评估",
+      }));
+      const props = {
+        intents, taxonomy: { technologies: [] }, reloadDataset: async () => ({}), onEvidence() {},
+        evidence: intents.map((item) => ({ id: item.evidenceId, meetingId: item.meetingId, quote: "希望评估交期" })),
+      };
+      const render = () => elements(harness.render(InsightsPage, props));
+      const table = () => render().find((node) => node.type === "Table").props;
+      const control = (className) => render().find((node) => node.props.className === className);
+      const select = (...ids) => table().rowSelection.onChange(ids);
+      const search = (query) => control("search-input").props.onChange({ target: { value: query } });
+      const filterStatus = (status) => control("status-select").props.onChange(status);
+      const check = (...ids) => {
+        assert.deepEqual(table().rowSelection.selectedRowKeys, ids);
+        assert.equal(renderedText(control("selected-count")), `已选 ${ids.length} 条`);
+      };
+
+      const page2 = table().dataSource[table().pagination.pageSize].id;
+      select("row-0");
+      select(...table().rowSelection.selectedRowKeys, page2, "row-8", "row-9", "row-10", "row-11");
+      search("客户甲");
+      check("row-0", page2, "row-9", "row-10", "row-11");
+      search("");
+      check("row-0", page2, "row-9", "row-10", "row-11");
+      filterStatus("待确认");
+      check("row-0", page2, "row-10", "row-11");
+      filterStatus("全部");
+      check("row-0", page2, "row-10", "row-11");
+      props.meetingId = "meeting-a";
+      check("row-0", page2, "row-11");
+      props.meetingId = undefined;
+      props.intents = intents.map((item) => item.id === "row-11" ? { ...item, status: "已确认" } : item);
+      check("row-0", page2);
+
+      const button = render().find((node) => node.type === "Button" && renderedText(node) === label);
+      assert.equal(button.props.disabled, false);
+      button.props.onClick();
+      await harness.settle();
+      assert.deepEqual(writes, [["row-0", action], [page2, action]]);
+      check();
+      select("row-0");
+      search("客户乙");
+      assert.deepEqual(table().dataSource.map((item) => item.id), ["row-8"]);
+      check();
+      assert.equal(render().find((node) => node.type === "Button" && renderedText(node) === label).props.disabled, true);
+    });
+  }
 });
 
 const formalStatus = (overrides = {}) => ({
