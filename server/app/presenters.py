@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, select
@@ -17,6 +18,8 @@ from .query_visibility import (
 )
 from .taxonomy_service import intent_path
 from .services import ai_original_snapshot
+from .speaker_audio_playback import safe_speaker_audio_path
+from .speaker_audio_source import speaker_audio_sources
 
 
 def iso(value: date | datetime | None) -> str | None:
@@ -454,7 +457,7 @@ def public_package(
 
 
 def public_speaker(
-    session: Session, speaker: m.SpeakerCluster, *, include_segments: bool = True
+    session: Session, speaker: m.SpeakerCluster, *, include_segments: bool = True, data_dir: Path | None = None,
 ) -> dict[str, Any]:
     recommended_function = (
         session.get(m.CustomerFunction, speaker.recommended_function_id)
@@ -491,8 +494,15 @@ def public_speaker(
         segments = session.scalars(
             select(m.SpeakerSegment)
             .where(m.SpeakerSegment.speaker_id == speaker.id)
-            .order_by(m.SpeakerSegment.start_ms)
+            .order_by(m.SpeakerSegment.start_ms, m.SpeakerSegment.id)
         ).all()
+        playable: set[str] = set()
+        if segments and data_dir is not None:
+            sources = speaker_audio_sources(session, speaker)
+            package = session.get(m.MeetingPackage, speaker.package_id)
+            available = {material.id for material in set(sources.values())
+                         if safe_speaker_audio_path(data_dir, material, package) is not None}
+            playable = {segment_id for segment_id, material in sources.items() if material.id in available}
         result["segments"] = [
             {
                 "id": segment.id,
@@ -501,6 +511,7 @@ def public_speaker(
                 "transcript": segment.transcript,
                 "confidence": segment.confidence,
                 "overlapping": segment.overlapping,
+                "playback_available": segment.id in playable,
             }
             for segment in segments
         ]

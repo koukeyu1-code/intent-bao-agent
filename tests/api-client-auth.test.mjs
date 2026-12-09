@@ -26,6 +26,141 @@ async function withClientFetch(fetch, callback) {
   }
 }
 
+test("speaker audio uses the authenticated segment URL and rejects non-audio or empty responses", async () => {
+  const controller = new AbortController();
+  const responses = [
+    new Response(new Uint8Array([1, 2]), { headers: { "Content-Type": "audio/wav" } }),
+    Response.json({ excerpt: "text only" }), new Response(null, { headers: { "Content-Type": "audio/wav" } }),
+    Response.json({ detail: "只读账号不能试听" }, { status: 403 }),
+  ];
+  let signal;
+  await withClientFetch(async (url, init) => {
+    assert.ok(url.endsWith("/speakers/s%2F1/segments/clip%2F2/audio"));
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.headers.Authorization, "Bearer test-only-token");
+    assert.equal(init.headers.Accept, "audio/wav");
+    signal = init.signal;
+    return responses.shift();
+  }, async () => {
+    const load = () => client.loadSpeakerSegmentAudio("s/1", "clip/2", controller.signal);
+    assert.equal((await load()).size, 2);
+    await assert.rejects(load, /未返回可播放的音频/);
+    await assert.rejects(load, /音频片段为空/);
+    await assert.rejects(load, (error) => error.status === 403 && /只读/.test(error.message));
+    controller.abort();
+    assert.equal(signal.aborted, true);
+  });
+});
+
+test("only a chosen playable segment opens a player and playing does not select split rows", async () => {
+  const harness = componentHarness();
+  const { SpeakerClips, SpeakerClipPlayback } = await loadModule("../../app/speaker-clips.tsx", {
+    react: harness.hooks, antd: { Button: "Button", Checkbox: "Checkbox" }, "./api-client": {},
+  });
+  const selected = [];
+  const props = { speakerId: "speaker", retry() {}, canPlay: true, selected: new Set(),
+    onSelect: (...args) => selected.push(args), details: { segments: [
+      { id: "a", start_ms: 3601000, end_ms: 3602000, transcript: "第一段", playback_available: true },
+      { id: "b", start_ms: 4300, end_ms: 4500, transcript: "第二段", playback_available: true },
+      { id: "c", start_ms: 5000, end_ms: 6000, transcript: "字幕", playback_available: false },
+    ] } };
+  const tree = () => harness.render(SpeakerClips, props);
+  const playButtons = () => elements(tree()).filter((el) => el.props["aria-label"]?.startsWith("试听 "));
+  const players = () => elements(tree()).filter((el) => el.type === SpeakerClipPlayback);
+  assert.equal(players().length, 0);
+  assert.equal(playButtons().length, 2);
+  assert.match(renderedText(tree()), /01:00:01–01:00:02/);
+  assert.match(renderedText(tree()), /00:00:04\.300–00:00:04\.500/);
+  assert.match(renderedText(tree()), /无可用原音/);
+  playButtons()[0].props.onClick();
+  assert.equal(players()[0].props.segmentId, "a");
+  playButtons()[0].props.onClick();
+  assert.deepEqual(players().map((player) => player.props.segmentId), ["b"]);
+  assert.deepEqual(selected, []);
+  elements(tree()).find((el) => el.type === "Checkbox").props.onChange({ target: { checked: true } });
+  assert.deepEqual(selected, [["a", true]]);
+  players()[0].props.onClose();
+  assert.equal(players().length, 0);
+  props.canPlay = false;
+  assert.match(renderedText(tree()), /仅可查看转写.*第一段.*字幕/);
+  assert.equal(playButtons().length, 0);
+});
+
+test("speaker detail changes discard late metadata even when the request ignores abort", async () => {
+  const harness = componentHarness();
+  const requests = [];
+  const { useSpeakerSegments } = await loadModule("../../app/speaker-clips.tsx", {
+    react: harness.hooks, antd: {}, "./api-client": { loadSpeakerDetail: (id, signal) =>
+      new Promise((resolve) => requests.push({ id, signal, resolve })) },
+  });
+  const read = (id, version = 1) => harness.render(() => useSpeakerSegments(id, version));
+  assert.equal(read("first").details, undefined);
+  await harness.settle();
+  assert.equal(read("second").details, undefined);
+  await harness.settle();
+  assert.equal(requests[0].signal.aborted, true);
+  requests[1].resolve({ segments: [{ id: "active" }] });
+  requests[0].resolve({ segments: [{ id: "stale" }] });
+  await harness.settle();
+  assert.deepEqual(read("second").details.segments, [{ id: "active" }]);
+  assert.equal(read("second", 2).details, undefined);
+  await harness.settle();
+  assert.equal(requests.length, 3);
+  harness.unmount();
+  assert.equal(requests[2].signal.aborted, true);
+});
+
+test("speaker player aborts pending audio and releases or reuses the clip on close or replay", async () => {
+  const harness = componentHarness();
+  const requests = [];
+  const { SpeakerClipPlayback } = await loadModule("../../app/speaker-clips.tsx", {
+    react: harness.hooks, antd: { Button: "Button" }, "./api-client": {
+      loadSpeakerSegmentAudio: (speaker, segment, signal) => new Promise((resolve, reject) => {
+        requests.push({ speaker, segment, signal, resolve, reject });
+      }),
+    },
+  });
+  const media = { src: "", currentTime: 0, plays: 0, pauses: 0, loads: 0,
+    async play() { this.plays++; }, pause() { this.pauses++; }, load() { this.loads++; },
+    removeAttribute(name) { delete this[name]; } };
+  const props = { speakerId: "speaker", segmentId: "a", onClose: () => harness.unmount() };
+  const tree = () => harness.render(SpeakerClipPlayback, props);
+  const audio = () => elements(tree()).find((el) => el.type === "audio");
+  const button = (name) => elements(tree()).find((el) => el.type === "Button" && renderedText(el) === name);
+  audio().props.ref.current = media;
+  await harness.settle();
+  button("取消读取").props.onClick();
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve(new Blob(["stale"]));
+  await harness.settle();
+  assert.equal(media.plays, 0);
+  props.segmentId = "b";
+  audio().props.ref.current = media;
+  await harness.settle();
+  requests[1].reject(new Error("原件暂不可用"));
+  await harness.settle();
+  assert.match(renderedText(tree()), /原件暂不可用/);
+  button("重试试听").props.onClick(); tree();
+  await harness.settle();
+  requests[2].resolve(new Blob(["audio"]));
+  await harness.settle();
+  const url = media.src;
+  assert.match(url, /^blob:/);
+  assert.equal(media.plays, 1);
+  media.currentTime = 3;
+  audio().props.onEnded();
+  button("重播").props.onClick();
+  assert.equal(media.currentTime, 0);
+  assert.equal(media.plays, 2);
+  assert.equal(requests.length, 3);
+  button("关闭试听").props.onClick();
+  assert.equal(media.pauses, 1);
+  assert.equal(media.loads, 1);
+  assert.equal(media.src, undefined);
+  await assert.rejects(fetch(url));
+});
+
 test("all parts of a dataset refresh receive the full 30-second budget", async () => {
   const budgets = new Map();
   let nextTimeout;

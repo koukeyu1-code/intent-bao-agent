@@ -16,6 +16,7 @@ _BACKUPS_TO_KEEP = 3
 _HEX = r"[a-f0-9]{64}"
 _AUDIO = re.compile(r"(?P<run>[a-f0-9]{32})-(?P<material>[A-Za-z0-9_-]+?)(?:-asr-\d+)?\.wav")
 _CHECKPOINT = re.compile(rf"{_HEX}(?:\.json|\.[a-f0-9]{{32}}\.tmp)")
+_SPEAKER_CLIP = re.compile(r"speaker-clip-[a-z0-9_]{8}")
 
 
 def _directories(root):
@@ -53,6 +54,24 @@ def _prune_checkpoints(root, cutoff):
             _remove_if_empty(package)
 
 
+def _prune_interrupted_speaker_clip(directory: Path, cutoff: float):
+    # Conversion times out in ten minutes. Normal responses delete their own
+    # clips; restart recovery only touches day-old directories of the exact shape.
+    try:
+        if (directory.is_symlink() or not directory.is_dir()
+                or directory.stat().st_mtime >= cutoff):
+            return
+        clip = directory / "clip.wav"
+        children = list(directory.iterdir())
+        if children:
+            if children != [clip] or clip.is_symlink() or not clip.is_file() or clip.stat().st_mtime >= cutoff:
+                return
+            clip.unlink()
+        directory.rmdir()
+    except OSError:
+        logger.debug("临时回放片段仍在使用或无法清理", exc_info=True)
+
+
 def clean_audio_after_restart(database, data_dir: Path):
     """Called after interrupted runs are finalized, before the worker starts."""
     temp = data_dir / "temp"
@@ -61,6 +80,9 @@ def clean_audio_after_restart(database, data_dir: Path):
     try:
         with database.session() as session:
             for path in temp.iterdir():
+                if _SPEAKER_CLIP.fullmatch(path.name):
+                    _prune_interrupted_speaker_clip(path, time.time() - 86400)
+                    continue
                 match = _AUDIO.fullmatch(path.name)
                 if not match or path.is_symlink() or not path.is_file():
                     continue

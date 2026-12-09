@@ -291,6 +291,8 @@ def slice_audio_segment(
     start_ms: int,
     end_ms: int,
     target: Path,
+    *,
+    audio_track_timeline: bool = False,
 ) -> bool:
     """Slice [start_ms, end_ms) from an audio file into a 16 kHz mono WAV."""
     ffmpeg = _resolve_media_executable(("ffmpeg",))
@@ -301,17 +303,22 @@ def slice_audio_segment(
         )
     duration_ms = max(0, end_ms - start_ms)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if audio_track_timeline:
+        # ASR timestamps for recordings with video start at sample zero of the
+        # extracted audio track. A screen recording may start its audio later
+        # than its video or contain timestamp gaps discarded by WAV extraction.
+        selection = ["-i", str(source), "-af",
+                     f"aresample=16000,atrim=start_sample={start_ms * 16}:end_sample={end_ms * 16},asetpts=PTS-STARTPTS"]
+    else:
+        selection = ["-ss", f"{start_ms / 1000:.3f}", "-i", str(source),
+                     "-t", f"{duration_ms / 1000:.3f}"]
     try:
         result = subprocess.run(
             [
                 ffmpeg,
                 "-y",
-                "-ss",
-                f"{start_ms / 1000:.3f}",
-                "-t",
-                f"{duration_ms / 1000:.3f}",
-                "-i",
-                str(source),
+                *selection,
+                "-vn",
                 "-ar",
                 "16000",
                 "-ac",

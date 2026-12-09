@@ -76,6 +76,7 @@ const request = async <T>(
   path: string,
   init?: RequestInit,
   timeoutMs?: number,
+  readResponse?: (response: Response) => Promise<T>,
 ): Promise<T> => {
   const method = (init?.method ?? "GET").toUpperCase();
   const isWrite = method !== "GET" && method !== "HEAD";
@@ -93,7 +94,7 @@ const request = async <T>(
         ...bearerHeaders(),
         ...(init?.headers ?? {}),
       },
-      signal: controller.signal,
+      signal: init?.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
     });
     if (!response.ok) {
       notifyUnauthorized(response.status);
@@ -110,7 +111,7 @@ const request = async <T>(
       if (isWrite && response.status >= 500) throw new WriteOutcomeUnknownError(reason, response.status);
       throw new ApiClientError(reason, response.status);
     }
-    return (await response.json()) as T;
+    return readResponse ? await readResponse(response) : (await response.json()) as T;
   } catch (error) {
     // 超时中止：写请求的结果未知（服务端可能已写入），必须提示用户
     // 刷新核对而不是引导盲目重试；读请求重试是安全的。
@@ -891,12 +892,26 @@ export interface SpeakerSegmentDetail {
   start_ms: number;
   end_ms: number;
   transcript: string;
+  playback_available: boolean;
 }
 
 export const loadSpeakerDetail = async (
   speakerId: string,
+  signal?: AbortSignal,
 ): Promise<{ segments: SpeakerSegmentDetail[] }> =>
-  request(`/speakers/${speakerId}`, undefined, 10_000);
+  request(`/speakers/${encodeURIComponent(speakerId)}`, { signal }, 10_000);
+
+export const loadSpeakerSegmentAudio = (speakerId: string, segmentId: string, signal: AbortSignal) =>
+  request<Blob>(`/speakers/${encodeURIComponent(speakerId)}/segments/${encodeURIComponent(segmentId)}/audio`,
+    { signal, headers: { Accept: "audio/wav" } }, 60_000, async (response) => {
+      const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+      if (type !== "audio/wav" && type !== "audio/x-wav") {
+        throw new ApiClientError("服务未返回可播放的音频片段", response.status);
+      }
+      const audio = await response.blob();
+      if (!audio.size) throw new ApiClientError("该音频片段为空", response.status);
+      return audio;
+    });
 
 export interface GoldenIntentRecord {
   quote: string;

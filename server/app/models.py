@@ -18,7 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
 
@@ -444,6 +444,10 @@ class SpeakerSegment(Base, AuditColumns):
     speaker_id: Mapped[str] = mapped_column(
         ForeignKey("speaker_clusters.id", ondelete="CASCADE"), index=True
     )
+    transcript_segment_id: Mapped[str | None] = mapped_column(
+        ForeignKey("transcript_segments.id", ondelete="SET NULL"), index=True
+    )
+    transcript_segment: Mapped[TranscriptSegment | None] = relationship()
     start_ms: Mapped[int] = mapped_column(Integer)
     end_ms: Mapped[int] = mapped_column(Integer)
     transcript: Mapped[str] = mapped_column(Text)

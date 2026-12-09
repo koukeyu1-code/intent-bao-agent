@@ -452,7 +452,7 @@ async function loadWorkspacePages(harness, api = {}) {
     react: harness.hooks, antd, "@ant-design/icons": {}, "./api-client": api,
     "./platform-taxonomy": platformTaxonomy, "./workflow-guards": workflowGuards, "./types": appTypes,
     "./analysis-progress": {}, "./intent-view-models": { latestFormalStatus }, "./evaluation-tsv": {},
-    "./model-settings-page": {}, "./login-gate": {}, "./platform-cascade-select": {}, "./view-permissions": {}, "./evidence-source-review": {},
+    "./model-settings-page": {}, "./login-gate": {}, "./platform-cascade-select": {}, "./view-permissions": {}, "./evidence-source-review": {}, "./speaker-clips": {},
   });
 }
 

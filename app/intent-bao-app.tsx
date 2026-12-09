@@ -63,6 +63,7 @@ import {
 } from "antd";
 import type { MenuProps, TableColumnsType, UploadProps } from "antd";
 import type { UploadFile } from "antd";
+import { SpeakerClips, useSpeakerSegments } from "./speaker-clips";
 import type { ECharts, EChartsOption } from "echarts";
 import React, {
   useCallback,
@@ -84,7 +85,6 @@ import {
   loadBootstrapDataset,
   loadMeetingPackage,
   loadPackageTasks,
-  loadSpeakerDetail,
   materialTypeForFile,
   mergeSpeakers,
   needsPdfException,
@@ -96,7 +96,6 @@ import {
   updateIntentStatus,
   uploadMeetingMaterial,
   type EvaluationReport,
-  type SpeakerSegmentDetail,
   type TaxonomyImportPreview,
 } from "./api-client";
 import {
@@ -2024,6 +2023,7 @@ function SpeakersPage({
   speakers,
   meetings,
   meetingId,
+  canPlayAudio,
   functions,
   onNavigate,
   onMeetingChange,
@@ -2032,6 +2032,7 @@ function SpeakersPage({
   speakers: SpeakerSegment[];
   meetings: MeetingPackage[];
   meetingId?: string;
+  canPlayAudio: boolean;
   functions: DictionaryCollection["functions"];
   onNavigate: NavigateTo;
   onMeetingChange: (packageId: string) => void;
@@ -2060,6 +2061,7 @@ function SpeakersPage({
     ? { ...persistedSpeaker, ...drafts[persistedSpeaker.id] }
     : persistedSpeaker;
   const activeMeeting = meetings.find((meeting) => meeting.id === meetingId);
+  const { details, retry: retrySegments } = useSpeakerSegments(activeSpeaker?.id, activeSpeaker?.version);
 
   const updateField = (
     id: string,
@@ -2117,9 +2119,7 @@ function SpeakersPage({
     () => new Set(),
   );
   const [splitSpeakerId, setSplitSpeakerId] = useState<string>();
-  const [splitSegments, setSplitSegments] = useState<
-    SpeakerSegmentDetail[]
-  >([]);
+  const splitOpen = Boolean(splitSpeakerId && splitSpeakerId === activeSpeaker?.id);
   const [splitSelectedIds, setSplitSelectedIds] = useState<Set<string>>(
     () => new Set(),
   );
@@ -2159,26 +2159,13 @@ function SpeakersPage({
     }
   };
 
-  const openSplit = async (speakerId: string) => {
+  const openSplit = (speakerId: string) => {
     setSplitSpeakerId(speakerId);
     setSplitSelectedIds(new Set());
-    try {
-      const detail = await loadSpeakerDetail(speakerId);
-      setSplitSegments(detail.segments);
-      if (!detail.segments.length) {
-        setSplitSpeakerId(undefined);
-        message.info("该说话人没有可拆分的转写片段");
-      }
-    } catch (error) {
-      const reason =
-        error instanceof Error ? error.message : "本地API暂不可用";
-      setSplitSpeakerId(undefined);
-      message.error(`读取片段失败：${reason}`);
-    }
   };
 
   const confirmSplit = async () => {
-    if (!splitSpeakerId || !meetingId || !splitSelectedIds.size) return;
+    if (!splitOpen || !splitSpeakerId || !meetingId || !splitSelectedIds.size) return;
     setSpeakerBusyId("split");
     try {
       await splitSpeaker({
@@ -2210,7 +2197,7 @@ function SpeakersPage({
         <Space wrap>
           <Button
             icon={<MergeOutlined />}
-            disabled={!scopedSpeakers.length || Boolean(splitSpeakerId)}
+            disabled={!scopedSpeakers.length || splitOpen}
             onClick={() => {
               setMergeMode((current) => !current);
               setSelectedMergeIds(new Set());
@@ -2234,7 +2221,7 @@ function SpeakersPage({
           <Select
             value={meetingId}
             placeholder="选择会议资料包"
-            onChange={onMeetingChange}
+            onChange={(id) => { setSplitSpeakerId(undefined); onMeetingChange(id); }}
             options={availableMeetings.map((meeting) => ({
               value: meeting.id,
               label: meeting.title,
@@ -2307,21 +2294,11 @@ function SpeakersPage({
         <Card className="content-card transcript-panel">
           {activeSpeaker ? (
             <>
-              <div className="audio-strip">
-                <Button shape="circle" icon={<PlayCircleOutlined />} />
-                <div className="audio-wave" aria-label="模拟音频波形">
-                  {Array.from({ length: 42 }, (_, index) => (
-                    <i
-                      key={index}
-                      style={{ height: `${8 + ((index * 13) % 26)}px` }}
-                    />
-                  ))}
-                </div>
-                <span>{activeSpeaker.timeRange.split("–")[0]}</span>
-              </div>
               <div className="transcript-quote">
                 <span>转写片段</span>
-                <blockquote>“{activeSpeaker.excerpt}”</blockquote>
+                {!details?.segments?.length && activeSpeaker.excerpt ? <blockquote>“{activeSpeaker.excerpt}”</blockquote> : null}
+                {!splitOpen ? <SpeakerClips key={`${activeSpeaker.id}:${activeSpeaker.version}`}
+                  speakerId={activeSpeaker.id} details={details} canPlay={canPlayAudio} retry={retrySegments} /> : null}
               </div>
               <div className="speaker-basis">
                 <ApiOutlined />
@@ -2335,8 +2312,8 @@ function SpeakersPage({
                 size="small"
                 icon={<ScissorOutlined />}
                 loading={speakerBusyId === "split"}
-                disabled={mergeMode}
-                onClick={() => void openSplit(activeSpeaker.id)}
+                disabled={mergeMode || !details?.segments?.length}
+                onClick={() => openSplit(activeSpeaker.id)}
               >
                 拆分此说话人
               </Button>
@@ -2445,9 +2422,9 @@ function SpeakersPage({
         </Card>
       </div>
 
-      <Modal
-        title={`拆分说话人片段`}
-        open={Boolean(splitSpeakerId)}
+      {splitOpen && activeSpeaker ? <Modal
+        title="拆分说话人片段"
+        open
         onCancel={() => setSplitSpeakerId(undefined)}
         onOk={() => void confirmSplit()}
         okText="拆分所选片段"
@@ -2461,40 +2438,15 @@ function SpeakersPage({
         <p className="identity-boundary">
           选择要移出的转写片段；确认后这些片段将归入一个新的待确认说话人。
         </p>
-        <div className="split-segment-list">
-          {splitSegments.map((segment) => (
-            <label
-              className="split-segment-item"
-              key={segment.id}
-              htmlFor={`split-${segment.id}`}
-            >
-              <Checkbox
-                id={`split-${segment.id}`}
-                checked={splitSelectedIds.has(segment.id)}
-                onClick={() => {
-                  setSplitSelectedIds((current) => {
-                    const next = new Set(current);
-                    if (next.has(segment.id)) {
-                      next.delete(segment.id);
-                    } else {
-                      next.add(segment.id);
-                    }
-                    return next;
-                  });
-                }}
-              />
-              <span>
-                {new Date(segment.start_ms).toISOString().slice(14, 19)}–
-                {new Date(segment.end_ms).toISOString().slice(14, 19)}
-              </span>
-              <blockquote>{segment.transcript}</blockquote>
-            </label>
-          ))}
-          {!splitSegments.length ? (
-            <Empty description="该说话人没有转写片段" />
-          ) : null}
-        </div>
-      </Modal>
+        <SpeakerClips key={`${activeSpeaker.id}:${activeSpeaker.version}`}
+          speakerId={activeSpeaker.id} details={details} canPlay={canPlayAudio} retry={retrySegments}
+          selected={splitSelectedIds} onSelect={(id, checked) => setSplitSelectedIds((current) => {
+            const next = new Set(current);
+            if (checked) next.add(id);
+            else next.delete(id);
+            return next;
+          })} />
+      </Modal> : null}
     </div>
   );
 }
@@ -5131,6 +5083,7 @@ function IntentBaoShell() {
       case "speakers":
         return (
           <SpeakersPage
+            canPlayAudio={user.role === "admin" || user.role === "user"}
             speakers={dataset.speakers}
             meetings={dataset.meetings}
             meetingId={speakerMeetingId}

@@ -1981,6 +1981,7 @@ def _run_audio_file(
             if segment_key not in existing_segment_keys:
                 session.add(m.SpeakerSegment(
                     speaker_id=cluster.id,
+                    transcript_segment=transcript,
                     start_ms=segment.start_ms,
                     end_ms=segment.end_ms,
                     transcript=segment.text,
@@ -3750,6 +3751,9 @@ def merge_speakers(
                 note=f"合并到{keep.label}",
             )
         )
+        # Persist the moved clips and observations before deleting their old
+        # cluster; the database cascades deletion of any clips still attached.
+        session.flush()
         session.delete(target)
     keep.version += 1
     session.commit()

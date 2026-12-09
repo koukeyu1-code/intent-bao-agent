@@ -1486,25 +1486,35 @@ button {
 
 .split-segment-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px 10px;
-  align-items: start;
+  gap: 7px;
+  min-width: 0;
   padding: 9px 10px;
   border: 1px solid #e7ebf1;
   border-radius: 7px;
   background: #fafbfd;
 }
 
-.split-segment-item > span {
-  color: #667085;
+.speaker-clip-actions, .speaker-clip-player {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  color: #52657a;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+}
+
+.speaker-clip-actions {
+  justify-content: space-between;
+}
+
+.speaker-clip-player audio {
+  width: 100%;
 }
 
 .split-segment-item blockquote {
-  grid-column: 2;
   margin: 0;
+  overflow-wrap: anywhere;
   color: #27435f;
   font-size: 13px;
   line-height: 1.55;
@@ -1611,38 +1621,6 @@ button {
   flex-direction: column;
 }
 
-.audio-strip {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 11px 12px;
-  border: 1px solid #dbe4ec;
-  border-radius: 8px;
-  background: #f7fafc;
-}
-
-.audio-wave {
-  display: flex;
-  height: 38px;
-  flex: 1;
-  align-items: center;
-  gap: 3px;
-  overflow: hidden;
-}
-
-.audio-wave i {
-  width: 3px;
-  min-height: 4px;
-  border-radius: 2px;
-  background: linear-gradient(180deg, #3d8ec1, #17a086);
-  opacity: 0.68;
-}
-
-.audio-strip > span {
-  color: var(--muted);
-  font-size: 10px;
-}
-
 .transcript-quote {
   flex: 1;
   padding: 34px 18px 24px;
@@ -1655,7 +1633,7 @@ button {
   letter-spacing: 0.13em;
 }
 
-.transcript-quote blockquote {
+.transcript-quote > blockquote {
   margin: 18px 0 0;
   color: #243b54;
   font-size: 20px;
@@ -3376,7 +3354,7 @@ button.function-attitude-item:not(:disabled):hover {
     padding: 24px 7px 18px;
   }
 
-  .transcript-quote blockquote {
+  .transcript-quote > blockquote {
     font-size: 17px;
   }
 

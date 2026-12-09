@@ -117,6 +117,8 @@ from .query_visibility import (
     visible_speaker_clause,
 )
 from .media_processing import ffmpeg_available, ffprobe_available
+from .speaker_audio_playback import safe_speaker_audio_path, speaker_audio_response
+from .speaker_audio_source import resolve_speaker_audio_source
 from .taxonomy_excel import (
     DEFAULT_MAX_XLSX_BYTES,
     preflight_taxonomy_xlsx,
@@ -1173,7 +1175,7 @@ def create_app(
             actor=audit_actor(user),
         )
         return {
-            "speaker": public_speaker(session, speaker),
+            "speaker": public_speaker(session, speaker, data_dir=settings.data_dir),
             "message": "说话人已合并。",
         }
 
@@ -1196,7 +1198,7 @@ def create_app(
             actor=audit_actor(user),
         )
         return {
-            "speaker": public_speaker(session, speaker),
+            "speaker": public_speaker(session, speaker, data_dir=settings.data_dir),
             "message": "说话人已拆分。",
         }
 
@@ -1277,7 +1279,7 @@ def create_app(
     @app.get("/api/speakers", tags=["说话人校验"])
     def list_speakers(
         session: DbSession,
-        _user: CurrentUser,
+        user: CurrentUser,
         package_id: str | None = None,
         status: str | None = None,
     ) -> dict:
@@ -1289,17 +1291,39 @@ def create_app(
         items = session.scalars(
             query.order_by(m.SpeakerCluster.package_id, m.SpeakerCluster.label)
         ).all()
+        audio_data_dir = settings.data_dir if user.role in {ROLE_ADMIN, ROLE_USER} else None
         return {
-            "items": [public_speaker(session, item) for item in items],
+            "items": [public_speaker(session, item, data_dir=audio_data_dir) for item in items],
             "total": len(items),
         }
 
     @app.get("/api/speakers/{speaker_id}", tags=["说话人校验"])
     def get_speaker(
-        speaker_id: str, session: DbSession, _user: CurrentUser
+        speaker_id: str, session: DbSession, user: CurrentUser
     ) -> dict:
         item = _get_visible_speaker_or_404(session, speaker_id)
-        return public_speaker(session, item)
+        audio_data_dir = settings.data_dir if user.role in {ROLE_ADMIN, ROLE_USER} else None
+        return public_speaker(session, item, data_dir=audio_data_dir)
+
+    @app.get("/api/speakers/{speaker_id}/segments/{segment_id}/audio", tags=["说话人校验"],
+             response_class=Response, responses={200: {"content": {"audio/wav": {}}}})
+    def play_speaker_segment(
+        speaker_id: str, segment_id: str, session: DbSession, _user: EditorUser,
+    ) -> Response:
+        speaker = _get_visible_speaker_or_404(session, speaker_id)
+        segment = session.scalar(select(m.SpeakerSegment).where(
+            m.SpeakerSegment.id == segment_id, m.SpeakerSegment.speaker_id == speaker.id,
+        ))
+        if segment is None:
+            raise HTTPException(404, "说话人片段不存在")
+        if segment.start_ms < 0 or segment.end_ms <= segment.start_ms:
+            raise HTTPException(422, "片段的音频起止时间无效")
+        material = resolve_speaker_audio_source(session, segment, speaker)
+        package = session.get(m.MeetingPackage, speaker.package_id)
+        path = safe_speaker_audio_path(settings.data_dir, material, package) if material and package else None
+        if path is None:
+            raise HTTPException(404, "没有可供回放的音频原件")
+        return speaker_audio_response(settings.data_dir, path, segment)
 
     @app.patch("/api/speakers/{speaker_id}/confirm", tags=["说话人校验"])
     @app.post("/api/speakers/{speaker_id}/confirm", tags=["说话人校验"])
@@ -1312,7 +1336,7 @@ def create_app(
         item = _get_visible_speaker_or_404(session, speaker_id)
         trusted_payload = payload.model_copy(update={"actor": audit_actor(user)})
         confirmed = confirm_speaker(session, item, trusted_payload)
-        return public_speaker(session, confirmed)
+        return public_speaker(session, confirmed, data_dir=settings.data_dir)
 
     @app.get("/api/intent-observations", tags=["意向确认"])
     def list_intent_observations(

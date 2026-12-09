@@ -18,15 +18,16 @@ export async function loadModule(relativePath, dependencies = {}) {
       esModuleInterop: true,
     },
   });
-  const module = { exports: {} };
+  const compiledModule = { exports: {} };
   const resolve = (name) => dependencies[name] ?? require(name);
-  new Function("require", "module", "exports", outputText)(resolve, module, module.exports);
-  return module.exports;
+  new Function("require", "module", "exports", outputText)(resolve, compiledModule, compiledModule.exports);
+  return compiledModule.exports;
 }
 
 export function componentHarness() {
   const slots = [];
   const effects = [];
+  const cleanups = new Map();
   let cursor = 0;
   const hooks = {
     ...React,
@@ -56,7 +57,10 @@ export function componentHarness() {
       const index = cursor++;
       const prior = slots[index];
       if (!prior || dependencies?.some((value, i) => !Object.is(value, prior[i]))) {
-        effects.push(effect);
+        effects.push(() => {
+          cleanups.get(index)?.();
+          cleanups.set(index, effect());
+        });
       }
       slots[index] = dependencies ?? [];
     },
@@ -71,6 +75,12 @@ export function componentHarness() {
       effects.splice(0).forEach((effect) => effect());
       // Service operations in these tests are mocked promises, without timers.
       await new Promise((resolve) => setImmediate(resolve));
+    },
+    unmount() {
+      effects.splice(0);
+      for (const cleanup of cleanups.values()) cleanup?.();
+      cleanups.clear();
+      slots.splice(0);
     },
   };
 }
