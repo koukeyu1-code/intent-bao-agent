@@ -234,7 +234,7 @@ test("keeps speaker labels and intent actions inside their responsive containers
   ]);
 
   assert.match(appSource, /className="speaker-list-item__meta"/);
-  assert.match(appSource, /aria-pressed=\{activeSpeaker\?\.id === speaker\.id\}/);
+  assert.match(appSource, /aria-pressed=\{mergeMode \? mergeIds\.includes\(speaker\.id\) : activeSpeaker\?\.id === speaker\.id\}/);
   assert.match(
     stylesSource,
     /\.speaker-list-item__meta strong,[\s\S]{0,180}white-space: nowrap;/,
@@ -452,7 +452,7 @@ async function loadWorkspacePages(harness, api = {}) {
     react: harness.hooks, antd, "@ant-design/icons": {}, "./api-client": api,
     "./platform-taxonomy": platformTaxonomy, "./workflow-guards": workflowGuards, "./types": appTypes,
     "./analysis-progress": {}, "./intent-view-models": { latestFormalStatus }, "./evaluation-tsv": {},
-    "./model-settings-page": {}, "./login-gate": {}, "./platform-cascade-select": {}, "./view-permissions": {}, "./evidence-source-review": {}, "./speaker-clips": {},
+    "./model-settings-page": {}, "./login-gate": {}, "./platform-cascade-select": {}, "./view-permissions": {}, "./evidence-source-review": {}, "./speaker-clips": {}, "./evidence-preview": {},
   });
 }
 
@@ -575,6 +575,62 @@ test("确认页三个批量按钮只写入筛选后仍可勾选的意向，并�
       assert.equal(render().find((node) => node.type === "Button" && renderedText(node) === label).props.disabled, true);
     });
   }
+});
+
+test("连续复核使用刷新后的同场待处理记录，失败不跳转且不沿用理由", async () => {
+  const harness = componentHarness();
+  const writes = [];
+  let reject = true;
+  const { InsightsPage } = await loadWorkspacePages(harness, {
+    WriteOutcomeUnknownError: class extends Error {},
+    updateIntentStatus: async (item, operation, note) => {
+      if (reject) throw new Error("未保存");
+      writes.push([item.id, operation, note]);
+    },
+  });
+  const intents = Array.from({ length: 6 }, (_, i) => ({
+    id: "row-" + i, evidenceId: "ev-" + i, version: 1, status: "待确认",
+    meetingId: i === 1 ? "meeting-b" : "meeting-a", customer: "客户甲",
+    confidence: i === 4 ? 0.99 : 0.5, identityConfirmed: i !== 2,
+    attitude: 4, adoptionStage: "内部评估",
+  }));
+  const props = {
+    intents, taxonomy: { technologies: [] }, meetings: [],
+    evidence: intents.map((item) => ({ id: item.evidenceId, meetingId: item.meetingId, quote: "原文 " + item.id })),
+    reloadDataset: async () => {
+      if (writes.length) {
+        props.intents = intents.map((row) => row.id === "row-3" || writes.some(([id]) => id === row.id)
+          ? { ...row, status: "已确认" } : row);
+      }
+      return props;
+    },
+  };
+  const render = () => elements(harness.render(InsightsPage, props));
+  const table = () => render().find((node) => node.type === "Table").props;
+  const modal = () => render().find((node) => node.props.title === "逐条人工复核");
+  const note = () => render().find((node) => node.props["aria-label"] === "复核理由").props;
+  const next = () => elements(modal().props.footer(null, { CancelBtn: "cancel", OkBtn: "ok" }))
+    .find((node) => renderedText(node) === "确认并看下一条" && node.type === "Button");
+  const filter = (value) => render().find((node) => node.props.className === "status-select").props.onChange(value);
+  filter("待补齐");
+  assert.deepEqual(table().dataSource.map((item) => item.id), ["row-2"]);
+  filter("需逐条复核");
+  const actions = elements(table().columns.at(-1).render(null, intents[0]));
+  actions.find((node) => node.props.className === "intent-row-actions__confirm").props.onClick();
+  assert.ok(next().props.disabled);
+  note().onChange({ target: { value: "第一条理由" } });
+  next().props.onClick();
+  await harness.settle();
+  assert.match(renderedText(modal()), /未保存/);
+  assert.equal(note().value, "第一条理由");
+  reject = false;
+  next().props.onClick();
+  await harness.settle();
+  assert.match(renderedText(modal()), /原文 row-5/);
+  assert.equal(note().value, "");
+  assert.equal(next(), undefined);
+  assert.ok(modal().props.okButtonProps.disabled);
+  assert.deepEqual(writes, [["row-0", "confirm", "第一条理由"]]);
 });
 
 const formalStatus = (overrides = {}) => ({

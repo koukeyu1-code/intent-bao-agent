@@ -1,4 +1,4 @@
-import type { ProcessingTask } from "./types";
+import type { MeetingPackage, ProcessingTask } from "./types";
 
 const terminalStatuses = new Set(["已完成", "不适用", "已取消", "处理失败"]);
 
@@ -26,6 +26,17 @@ export function analysisOutcome(tasks: ProcessingTask[]) {
   return "completed" as const;
 }
 
+// 只用正在分析的当前批次覆盖进度。终态的资料包和业务状态仍由服务端决定。
+export function withAnalysisProgress(meeting: MeetingPackage, snapshot?: ProcessingTask[]): MeetingPackage {
+  if (meeting.status !== "分析中" || !snapshot?.length) return meeting;
+  const tasks = selectAnalysisRunTasks(snapshot.filter((task) => task.packageId === meeting.id));
+  if (!tasks.length || analysisOutcome(tasks)) return meeting;
+  const active = tasks.find((task) => task.status === "处理中") ?? tasks.find((task) => task.status === "待处理");
+  const total = tasks.reduce((sum, task) =>
+    sum + (task.status === "已完成" || task.status === "不适用" ? 100 : task.progress), 0);
+  return { ...meeting, progress: Math.round(total / tasks.length), currentStep: active?.stage ?? meeting.currentStep };
+}
+
 export function hasUnalignedMaterials(task: ProcessingTask) {
   if (task.stage !== "资料对齐") return false;
   const result = task.result ?? {};
@@ -35,6 +46,8 @@ export function hasUnalignedMaterials(task: ProcessingTask) {
 
 export function analysisCompletionWarning(tasks: ProcessingTask[]) {
   const warnings: string[] = [];
+  const rejected = Number(tasks.find((task) => task.stage === "意向抽取")?.result?.rejected_observation_count);
+  if (rejected > 0) warnings.push(`${rejected} 条意向未通过校验，未生成草稿`);
   if (tasks.some((task) => task.stage === "意向抽取" &&
     Number(task.result?.evidence_source_review_count ?? 0) > Number(task.result?.evidence_source_resolved_count ?? 0))) {
     warnings.push("请查看引文来源复核");

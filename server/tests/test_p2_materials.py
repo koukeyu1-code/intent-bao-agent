@@ -157,3 +157,61 @@ def test_failed_identity_sub_batch_keeps_successful_recommendations(pipeline):
     assert [row.recommended_name for row in speakers] == ["待核对甲", None]
     assert [row.status for row in speakers] == ["待确认", "待确认"]
     assert json.loads(pipeline.task("身份辅助匹配").result_json)["recommendations"] == 1
+
+
+def test_identity_prefix_must_be_explicit_and_consistent():
+    attendees = [{"display_name": "周工", "role": "工程", "function_id": "eng"}]
+    assert services._explicit_attendee(["工程周工"] * 2, attendees, "eng") == attendees[0]
+    assert services._explicit_attendee(["周工"], attendees * 2, "eng") is None
+    assert services._explicit_attendee(["周工", None], attendees, "eng") is None
+    assert services._explicit_attendee(["周工"], attendees, "buyer") is None
+    for prefix, expected in [("工程周工：", "工程周工"), ("转述周工的意见，", None), ("", None)]:
+        text = "[01:05:17.000-01:05:19.900] " + prefix + "可以推进"
+        hit = next(services._quote_matches({"type": "转写片段", "content": text}, "可以推进"))
+        assert services._verbatim_speaker_prefix(hit, "可以推进") == expected
+
+
+def test_verbatim_attendee_only_recommends_and_does_not_auto_confirm(pipeline):
+    tech, function = _seed_dictionaries(pipeline)
+    source = pipeline.add_file("评审.txt", "人工纪要")
+    (pipeline.settings.data_dir / source.relative_path).write_text("工程周工：安排样机验证。", encoding="utf-8")
+    pipeline.session.add(m.MeetingAttendee(
+        package_id=pipeline.package.id, display_name="周工", role="工程", function_id=function.id,
+    ))
+    pipeline.session.commit()
+    invocations = []
+
+    def recommend(**kwargs):
+        invocations.append(kwargs)
+        return []
+
+    run = services.execute_analysis_run(
+        pipeline.session, pipeline.run, settings=pipeline.settings, adapter=_observation_intent(tech, function),
+        stage_adapter=SimpleNamespace(recommend_identities=recommend),
+    )
+    assert run.status == "已完成" and not invocations
+    speaker = pipeline.session.scalar(select(m.SpeakerCluster))
+    assert (speaker.recommended_name, speaker.status, speaker.confirmed_name) == ("周工", "待确认", None)
+    assert json.loads(pipeline.task("身份辅助匹配").result_json)["explicit_attendees"] == 1
+
+
+@pytest.mark.parametrize("label,expected", [("工程周工", True), ("周工", False), ("采购周工", False)])
+def test_missing_function_requires_both_role_and_attendee_in_source(pipeline, label, expected):
+    tech, function = _seed_dictionaries(pipeline)
+    source = pipeline.add_file("交流.srt", "转写稿")
+    (pipeline.settings.data_dir / source.relative_path).write_text(
+        f"1\n00:00:01,000 --> 00:00:05,000\n{label}：安排样机验证。\n", encoding="utf-8")
+    pipeline.session.add(m.MeetingAttendee(
+        package_id=pipeline.package.id, display_name="周工", role="工程", function_id=function.id,
+    ))
+    pipeline.session.commit()
+    adapter = _observation_intent(tech, SimpleNamespace(id=None))
+    run = services.execute_analysis_run(
+        pipeline.session, pipeline.run, settings=pipeline.settings, adapter=adapter,
+        stage_adapter=SimpleNamespace(recommend_identities=lambda **_: []),
+    )
+    assert run.status == "已完成"
+    row = pipeline.session.scalar(select(m.RawIntentObservation))
+    assert row.function_id == (function.id if expected else None)
+    assert row.ai_snapshot["function_id"] == row.function_id
+    assert row.status == "待确认"

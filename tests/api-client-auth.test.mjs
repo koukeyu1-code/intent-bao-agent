@@ -53,6 +53,95 @@ test("speaker audio uses the authenticated segment URL and rejects non-audio or 
   });
 });
 
+test("evidence previews use authenticated requests limited to the selected evidence", async () => {
+  const urls = [];
+  const controller = new AbortController();
+  const responses = [
+    Response.json({ id: "old/1", kind: "audio" }),
+    new Response("audio", { headers: { "Content-Type": "audio/wav" } }),
+    new Response("image", { headers: { "Content-Type": "image/png" } }),
+    new Response("not an image", { headers: { "Content-Type": "application/pdf" } }),
+    new Response("", { headers: { "Content-Type": "image/png" } }),
+  ];
+  await withClientFetch(async (url, init) => {
+    urls.push(new URL(url).pathname);
+    assert.equal(init.headers.Authorization, "Bearer test-only-token");
+    assert.equal(init.credentials, "omit");
+    assert.equal(init.cache, "no-store");
+    return responses.shift();
+  }, async () => {
+    assert.equal((await client.loadEvidencePreview("old/1", controller.signal)).kind, "audio");
+    assert.equal((await client.loadEvidenceAudio("old/1", controller.signal)).type, "audio/wav");
+    const page = () => client.loadEvidencePage("pdf", controller.signal);
+    assert.equal((await page()).type, "image/png");
+    await assert.rejects(page, /未返回 PDF/);
+    await assert.rejects(page, /预览为空/);
+    assert.deepEqual(urls.slice(0, 3), [
+      "/api/evidence/old%2F1/preview", "/api/evidence/old%2F1/audio", "/api/evidence/pdf/page",
+    ]);
+  });
+});
+
+test("a selected historical version cannot display another meeting's media or late metadata", async () => {
+  const harness = componentHarness();
+  const requests = [];
+  const { EvidencePreview } = await loadModule("../../app/evidence-preview.tsx", {
+    react: harness.hooks, antd: { Button: "Button" }, "./speaker-clips": { SpeakerClipPlayback: "Player" },
+    "./api-client": {
+      ApiClientError: client.ApiClientError,
+      loadEvidencePreview: (id, signal) => new Promise((resolve) => requests.push({ id, signal, resolve })),
+    },
+  });
+  const evidence = { id: "first", meetingId: "old", quote: "所引发言", timecode: "原始时间" };
+  const tree = () => harness.render(EvidencePreview, { evidence });
+  const audio = (id) => ({ id, kind: "audio", package_id: "old", locator: "原始时间",
+    excerpt: "所引发言", material_type: "录屏" });
+  tree(); await harness.settle();
+  evidence.id = "second";
+  tree(); await harness.settle();
+  assert.equal(requests[0].signal.aborted, true);
+  requests[1].resolve(audio("second"));
+  requests[0].resolve(audio("first"));
+  await harness.settle();
+  assert.match(renderedText(tree()), /试听录屏原音/);
+  assert.ok(!elements(tree()).some((entry) => entry.type === "Player"));
+  elements(tree()).find((entry) => entry.type === "Button").props.onClick();
+  assert.equal(elements(tree()).find((entry) => entry.type === "Player").props.evidenceId, "second");
+  evidence.meetingId = "other";
+  assert.match(renderedText(tree()), /不一致/);
+  assert.ok(!elements(tree()).some((entry) => entry.type === "Player"));
+  evidence.id = "subtitle";
+  tree(); await harness.settle();
+  requests[2].resolve({ id: "subtitle", kind: "unavailable", reason: "证据仅有字幕" });
+  await harness.settle();
+  assert.match(renderedText(tree()), /仅有字幕/);
+  assert.ok(!elements(tree()).some((entry) => entry.type === "Button"));
+  harness.unmount();
+});
+
+test("closing a PDF preview cancels loading and revokes the local image", async () => {
+  const harness = componentHarness();
+  let request;
+  const { EvidencePage } = await loadModule("../../app/evidence-preview.tsx", {
+    react: harness.hooks, antd: { Image: "Image" }, "./speaker-clips": {},
+    "./api-client": { loadEvidencePage: (id, signal) => new Promise((resolve) => { request = { id, signal, resolve }; }) },
+  });
+  const tree = () => harness.render(EvidencePage, { id: "v1", page: 2 });
+  tree(); await harness.settle();
+  harness.unmount();
+  assert.equal(request.signal.aborted, true);
+  request.resolve(new Blob(["stale"]));
+  await harness.settle();
+  tree(); await harness.settle();
+  request.resolve(new Blob(["image"]));
+  await harness.settle();
+  const image = elements(tree()).find((entry) => entry.type === "Image");
+  assert.match(image.props.alt, /第 2 页/);
+  assert.match(image.props.src, /^blob:/);
+  harness.unmount();
+  await assert.rejects(fetch(image.props.src));
+});
+
 test("only a chosen playable segment opens a player and playing does not select split rows", async () => {
   const harness = componentHarness();
   const { SpeakerClips, SpeakerClipPlayback } = await loadModule("../../app/speaker-clips.tsx", {
@@ -592,4 +681,19 @@ test("task polling normalizes the real snake-case server response, preserving cu
     assert.equal(items[0].finishedAt, "2026-09-10T00:10:00Z");
     assert.equal(items[0].result.batches, 5);
   });
+});
+
+test("polling scopes requests to a run or the latest batch, history remains available", async () => {
+  const urls = [];
+  await withClientFetch(async (url) => {
+    urls.push(String(url));
+    return Response.json({ total: 0, items: [] });
+  }, async () => {
+    await client.loadPackageTasks("test", { latest: true });
+    await client.loadPackageTasks("test", { runId: "a&b" });
+    await client.loadPackageTasks("test");
+  });
+  assert.match(urls[0], /\/test\/tasks\?latest_only=true$/);
+  assert.match(urls[1], /\/test\/tasks\?analysis_run_id=a%26b$/);
+  assert.match(urls[2], /\/test\/tasks$/);
 });

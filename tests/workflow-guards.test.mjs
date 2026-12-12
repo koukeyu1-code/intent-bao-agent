@@ -4,6 +4,7 @@ import { formatGoldenRecord, parseGoldenRecords } from "../app/evaluation-tsv.ts
 import { defaultTechnologyId } from "../app/platform-taxonomy.ts";
 
 import {
+  assertConsistentMeetingStages,
   assertIntentReadyForSave,
   intentConfirmationRisks,
   latestRefresh,
@@ -228,6 +229,23 @@ const confirmationEvidence = {
   quote: "我们先安排内部评估，再讨论是否进入样品验证。",
   timecode: "01:05–01:15",
 };
+
+test("同会同范围先统一阶段，其他场次、项目及未确定范围不误拦", () => {
+  const a = { ...confirmableIntent, adoptionScopeKey: "scope-a" };
+  const b = { ...a, id: "another", adoptionStage: "确认导入" };
+  assert.throws(() => assertConsistentMeetingStages([a, b]), /先核对并统一阶段/);
+  for (const change of [
+    { meetingId: "meeting-2" }, { adoptionScopeKey: "scope-b" },
+    { adoptionScopeKey: undefined }, { adoptionStage: a.adoptionStage },
+  ]) {
+    assert.doesNotThrow(() => assertConsistentMeetingStages([a, { ...b, ...change }]));
+  }
+  for (const mode of ["manual", "batch"]) {
+    const submit = (item) => prepareIntentConfirmation(item, confirmationEvidence, { mode, note: "已核对" });
+    assert.throws(() => submit({ ...b, meetingAdoptionStage: a.adoptionStage }), /本场同一范围已确认“内部评估”/);
+    assert.doesNotThrow(() => submit({ ...a, meetingAdoptionStage: a.adoptionStage }));
+  }
+});
 
 test("low confidence and conflict stay blocked in batch, including a single selected record", () => {
   assert.equal(

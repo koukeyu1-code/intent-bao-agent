@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from . import models as m
 from .local_cors import LocalFrontendCORS, loopback_origins
@@ -61,10 +61,12 @@ from .presenters import (
     package_data_scope,
     public_evidence,
     public_formal_status,
+    public_formal_statuses,
     public_master_data,
     public_material,
     public_observation,
     public_package,
+    public_packages,
     public_speaker,
     public_task,
 )
@@ -110,6 +112,7 @@ from .stage_orchestrator import (
 )
 from .exporting import export_package
 from .evaluation import run_evaluation
+from .evidence_preview import evidence_source, pdf_preview_png, preview_source, verify_original
 from .query_visibility import (
     get_visible_observation,
     get_visible_speaker,
@@ -518,7 +521,7 @@ def create_app(
             "dashboard": dashboard_summary(session),
             "master_data": public_master_data(session),
             "meeting_packages": {
-                "items": [public_package(session, item) for item in packages],
+                "items": public_packages(session, packages),
                 "total": session.scalar(
                     select(func.count()).select_from(m.MeetingPackage)
                 )
@@ -653,7 +656,7 @@ def create_app(
             .limit(limit)
         ).all()
         return {
-            "items": [public_package(session, item) for item in items],
+            "items": public_packages(session, items),
             "total": session.scalar(count_query) or 0,
             "offset": offset,
             "limit": limit,
@@ -1264,17 +1267,26 @@ def create_app(
         "/api/meeting-packages/{package_id}/tasks", tags=["处理任务"]
     )
     def list_package_tasks(
-        package_id: str, session: DbSession, _user: CurrentUser
+        package_id: str, session: DbSession, _user: CurrentUser,
+        analysis_run_id: str | None = Query(default=None, min_length=1, max_length=64),
+        latest_only: bool = False,
     ) -> dict:
         _get_or_404(session, m.MeetingPackage, package_id, "会议资料包")
-        items = session.scalars(
-            select(m.ProcessingTask)
-            .where(m.ProcessingTask.package_id == package_id)
-            .order_by(
-                m.ProcessingTask.created_at.desc(), m.ProcessingTask.stage_order
-            )
-        ).all()
-        return {"items": [public_task(item) for item in items], "total": len(items)}
+        task, run = m.ProcessingTask, m.AnalysisRun
+        query = (select(task, run)
+                 .join(run, task.analysis_run_id == run.id)
+                 .options(load_only(run.id, run.status, run.created_at))
+                 .where(task.package_id == package_id, run.package_id == package_id)
+                 .order_by(task.created_at.desc(), task.stage_order))
+        if analysis_run_id is not None:
+            query = query.where(task.analysis_run_id == analysis_run_id)
+        elif latest_only:
+            latest = (select(run.id).where(run.package_id == package_id)
+                      .order_by(run.created_at.desc(), run.id.desc())
+                      .limit(1).correlate(None).scalar_subquery())
+            query = query.where(task.analysis_run_id == latest)
+        items = [public_task(row, analysis) for row, analysis in session.execute(query)]
+        return {"items": items, "total": len(items)}
 
     @app.get("/api/speakers", tags=["说话人校验"])
     def list_speakers(
@@ -1651,7 +1663,7 @@ def create_app(
             )
         ).all()
         return {
-            "items": [public_formal_status(session, item) for item in items],
+            "items": public_formal_statuses(session, items),
             "total": len(items),
         }
 
@@ -1672,7 +1684,7 @@ def create_app(
         ),
         ):
         item = _get_or_404(session, m.EvidenceFragment, evidence_id, "证据")
-        if not source or not item.material_file_id:
+        if not source:
             return {
                 "id": item.id,
                 "locator": item.locator,
@@ -1687,17 +1699,51 @@ def create_app(
                 status_code=403,
                 detail="只读账户无权下载原始会议材料",
             )
-        material = _get_or_404(
-            session, m.MaterialFile, item.material_file_id, "原始材料"
-        )
-        path = (settings.data_dir / material.relative_path).resolve()
-        if settings.data_dir.resolve() not in path.parents or not path.is_file():
-            raise HTTPException(status_code=404, detail="原始文件不可用")
+        material, path, _ = evidence_source(session, settings.data_dir, item)
+        verify_original(material, path)
         return FileResponse(
             path,
             filename=material.safe_name,
             media_type=material.media_type or "application/octet-stream",
+            headers={"Cache-Control": "private, no-store"},
         )
+
+    @app.get("/api/evidence/{evidence_id}/preview", tags=["证据"])
+    def get_evidence_preview(evidence_id: str, session: DbSession, _user: EditorUser) -> dict:
+        item = _get_or_404(session, m.EvidenceFragment, evidence_id, "证据")
+        try:
+            kind, material, _ = preview_source(session, settings.data_dir, item)
+        except HTTPException as exc:
+            if exc.status_code not in {404, 409, 422}:
+                raise
+            # Missing originals and unlinked legacy excerpts are normal history states.
+            return {"id": item.id, "kind": "unavailable", "reason": exc.detail}
+        return {
+            "id": item.id, "package_id": item.package_id, "kind": kind,
+            "locator": item.locator, "excerpt": item.excerpt, "page_no": item.page_no,
+            "material_type": material.material_type,
+        }
+
+    @app.get("/api/evidence/{evidence_id}/audio", tags=["证据"], response_class=Response,
+             responses={200: {"content": {"audio/wav": {}}}})
+    def play_evidence(evidence_id: str, session: DbSession, _user: EditorUser) -> Response:
+        item = _get_or_404(session, m.EvidenceFragment, evidence_id, "证据")
+        kind, material, path = preview_source(session, settings.data_dir, item)
+        if kind != "audio":
+            raise HTTPException(422, "此证据未关联原音")
+        verify_original(material, path)
+        return speaker_audio_response(settings.data_dir, path, item)
+
+    @app.get("/api/evidence/{evidence_id}/page", tags=["证据"], response_class=Response,
+             responses={200: {"content": {"image/png": {}}}})
+    def show_evidence_page(evidence_id: str, session: DbSession, _user: EditorUser) -> Response:
+        item = _get_or_404(session, m.EvidenceFragment, evidence_id, "证据")
+        kind, material, path = preview_source(session, settings.data_dir, item)
+        if kind != "pdf":
+            raise HTTPException(422, "此证据未关联 PDF 页面")
+        verify_original(material, path)
+        return Response(pdf_preview_png(path, item, material), media_type="image/png",
+                        headers={"Cache-Control": "private, no-store"})
 
     @app.get("/api/dashboard/summary", tags=["看板"])
     def get_dashboard_summary(
@@ -1757,7 +1803,7 @@ def create_app(
                 m.FormalIntentStatus.version_no.desc(),
             )
         ).all()
-        rows = [public_formal_status(session, item) for item in items]
+        rows = public_formal_statuses(session, items)
         return {
             "items": rows,
             "total": len(rows),

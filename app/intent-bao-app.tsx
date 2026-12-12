@@ -28,7 +28,6 @@ import {
   SearchOutlined,
   ScissorOutlined,
   SettingOutlined,
-  SoundOutlined,
   UserSwitchOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
@@ -128,9 +127,12 @@ import {
 } from "./platform-taxonomy";
 import { canAccessView, resolveAuthorizedView } from "./view-permissions";
 import { EvidenceSourceReview } from "./evidence-source-review";
+import { EvidencePreview } from "./evidence-preview";
 import {
+  assertConsistentMeetingStages,
   assertIntentConfirmationEvidence,
   assertIntentReadyForSave,
+  intentConfirmationIssue,
   intentConfirmationRisks,
   pendingUploadIds,
   uploadProgressLabel,
@@ -201,6 +203,7 @@ import {
   formatTaskTime,
   selectAnalysisRunTasks,
   watchAnalysisRun,
+  withAnalysisProgress,
 } from "./analysis-progress";
 
 type CompetitorProductGroup = {
@@ -557,12 +560,14 @@ function StatusTag({ value }: { value: string }) {
 function EvidenceDrawer({
   open,
   evidence,
+  canPreview,
   decision,
   history,
   onClose,
 }: {
   open: boolean;
   evidence?: Evidence;
+  canPreview: boolean;
   decision?: IntentObservation | FormalIntentStatus | HistoryEvent;
   history: HistoryEvent[];
   onClose: () => void;
@@ -605,8 +610,8 @@ function EvidenceDrawer({
                 label: "证据位置",
                 children: (
                   <Space wrap>
-                    <Tag icon={<SoundOutlined />}>{evidence.timecode}</Tag>
-                    {evidence.pdfPage ? (
+                    <Tag style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>{evidence.timecode}</Tag>
+                    {evidence.pdfPage && !evidence.timecode.includes(`第${evidence.pdfPage}页`) ? (
                       <Tag icon={<FileTextOutlined />}>
                         PDF 第 {evidence.pdfPage} 页
                       </Tag>
@@ -623,10 +628,18 @@ function EvidenceDrawer({
               {
                 key: "source",
                 label: "证据类型",
-                children: evidence.sourceType,
+                children: evidence.sourceType === "原始录音" ? "转写片段" : evidence.sourceType,
               },
             ]}
           />
+
+          {open && <section aria-label="原件核对" style={{ display: "grid", gap: 10, marginTop: 14, justifyItems: "start" }}>
+            {!canPreview
+              ? <p role="note">只读账户仅可查看证据摘录。</p>
+              : evidence.sourceType === "原始录音" || evidence.pdfPage
+                ? <EvidencePreview key={evidence.id} evidence={evidence} />
+                : <p role="note">此证据没有可回看的录音时间段或 PDF 页码。</p>}
+          </section>}
 
           <div className="source-label source-label--ai">AI建议</div>
           <Paragraph className="ai-reason">{evidence.aiReason}</Paragraph>
@@ -1012,14 +1025,15 @@ function useAnalysisMonitor(meetings: MeetingPackage[], reloadDataset: ReloadDat
   const watchingRef = useRef(new Map<string, { meetingId: string; controller: AbortController }>());
   const notifiedRuns = useRef(new Set<string>());
   const pendingReads = useRef(new Map<string, ReturnType<typeof loadPackageTasks>>());
-  const readTasks = useCallback((meetingId: string) => {
-    const current = pendingReads.current.get(meetingId);
+  const readTasks = useCallback((meetingId: string, runId?: string) => {
+    const key = JSON.stringify([meetingId, runId]);
+    const current = pendingReads.current.get(key);
     if (current) return current;
-    const reading = loadPackageTasks(meetingId).finally(() => pendingReads.current.delete(meetingId));
-    pendingReads.current.set(meetingId, reading);
+    const reading = loadPackageTasks(meetingId, runId ? { runId } : { latest: true })
+      .finally(() => pendingReads.current.delete(key));
+    pendingReads.current.set(key, reading);
     return reading;
   }, []);
-  const [watchingCount, setWatchingCount] = useState(0);
   const [taskSnapshots, setTaskSnapshots] = useState<Record<string, ProcessingTask[]>>({});
   const [pollingErrors, setPollingErrors] = useState<Record<string, string | undefined>>({});
   const [refreshError, setRefreshError] = useState<string>();
@@ -1040,40 +1054,44 @@ function useAnalysisMonitor(meetings: MeetingPackage[], reloadDataset: ReloadDat
       if (!mounted.current || watchingRef.current.has(runId) || notifiedRuns.current.has(runId)) return;
       const controller = new AbortController();
       watchingRef.current.set(runId, { meetingId, controller });
-      setWatchingCount(watchingRef.current.size);
       try {
         const outcome = await watchAnalysisRun({
           runId,
           signal: controller.signal,
-          load: () => readTasks(meetingId),
-          onTasks: (items) => setTaskSnapshots((current) => ({ ...current, [meetingId]: items })),
+          load: () => readTasks(meetingId, runId),
+          onTasks: (items) => setTaskSnapshots((current) => {
+            const previous = current[meetingId]?.[0];
+            if (previous && (previous.analysisRunCreatedAt ?? "") > (items[0]?.analysisRunCreatedAt ?? "")) return current;
+            return { ...current, [meetingId]: items };
+          }),
           onConnectionError: (reason) => setPollingErrors((current) => ({ ...current, [meetingId]: reason })),
         });
         if (!outcome || controller.signal.aborted) return;
         notifiedRuns.current.add(runId);
+        const key = `analysis-${meetingId}`;
         if (outcome.status === "cancelled") {
-          message.warning(`分析任务已取消。任务：${runId}`, 5);
+          message.warning({ key, content: "分析已取消" });
         } else if (outcome.status === "failed") {
           const failed = outcome.tasks.find((item) => item.status === "处理失败");
-          message.error(`分析处理失败。阶段：${failed?.stage}；原因：${failed?.errorMessage || "请查看资料包详情"}`, 6);
+          message.error({ key, content: `${failed?.stage ?? "分析"}失败，请查看资料包详情` });
         } else {
           const warning = analysisCompletionWarning(outcome.tasks);
-          if (warning) message.warning(`分析已完成，${warning}。任务：${runId}`, 6);
-          else message.success(`分析已完成。任务：${runId}；资料包：${meetingId}`, 5);
+          if (warning) message.warning({ key, content: `分析完成，${warning}` });
+          else message.success({ key, content: "分析完成，可查看结果", duration: 2 });
         }
         await reloadDataset().then(() => setRefreshError(undefined)).catch((error) => {
           setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
         });
       } finally {
         watchingRef.current.delete(runId);
-        if (!controller.signal.aborted) setWatchingCount(watchingRef.current.size);
       }
     },
     [readTasks, reloadDataset],
   );
 
   useEffect(() => {
-    if (watchingCount === 0 && !meetings.some((item) => item.status === "分析中")) return;
+    // 正常轮询只读当前批次的阶段。全量刷新失败时才在后台重试。
+    if (!refreshError) return;
     let busy = false;
     const timer = window.setInterval(() => {
       if (busy) return;
@@ -1083,22 +1101,31 @@ function useAnalysisMonitor(meetings: MeetingPackage[], reloadDataset: ReloadDat
       }).finally(() => { busy = false; });
     }, 4_000);
     return () => window.clearInterval(timer);
-  }, [watchingCount, meetings, reloadDataset]);
+  }, [refreshError, reloadDataset]);
 
   useEffect(() => {
     let alive = true;
-    for (const meeting of meetings.filter((item) => item.status === "分析中")) {
-      if ([...watchingRef.current.values()].some((watcher) => watcher.meetingId === meeting.id)) continue;
-      void readTasks(meeting.id).then(({ items }) => {
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const discover = async (meetingId: string) => {
+      if ([...watchingRef.current.values()].some((watcher) => watcher.meetingId === meetingId)) return;
+      try {
+        const { items } = await readTasks(meetingId);
         if (!alive) return;
-        setTaskSnapshots((current) => ({ ...current, [meeting.id]: items }));
         const tasks = selectAnalysisRunTasks(items);
-        if (tasks.length) void watchAnalysis(meeting.id, tasks[0].analysisRunId);
-      }).catch((error) => {
-        if (alive) setPollingErrors((current) => ({ ...current, [meeting.id]: error instanceof Error ? error.message : "无法读取分析状态" }));
-      });
+        if (tasks.length) {
+          setTaskSnapshots((current) => ({ ...current, [meetingId]: tasks }));
+          void watchAnalysis(meetingId, tasks[0].analysisRunId);
+          return;
+        }
+      } catch (error) {
+        if (alive) setPollingErrors((current) => ({ ...current, [meetingId]: error instanceof Error ? error.message : "无法读取分析状态" }));
+      }
+      if (alive) timers.push(setTimeout(() => void discover(meetingId), 2_000));
+    };
+    for (const meeting of meetings) {
+      if (meeting.status === "分析中") void discover(meeting.id);
     }
-    return () => { alive = false; };
+    return () => { alive = false; timers.forEach(clearTimeout); };
   }, [meetings, readTasks, watchAnalysis]);
 
   return { watchAnalysis, readTasks, taskSnapshots, setTaskSnapshots, pollingErrors, setPollingErrors, refreshError, setRefreshError };
@@ -1152,7 +1179,7 @@ function MeetingsPage({
   const [form] = Form.useForm();
   const { watchAnalysis, readTasks, taskSnapshots, setTaskSnapshots, pollingErrors, setPollingErrors, refreshError, setRefreshError } = analysisMonitor;
   useEffect(() => {
-    if (!detailId) return;
+    if (!detailId || detail?.status === "分析中") return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
@@ -1161,9 +1188,12 @@ function MeetingsPage({
         if (!alive) return;
         setTaskSnapshots((current) => ({ ...current, [detailId]: items }));
         setPollingErrors((current) => ({ ...current, [detailId]: undefined }));
+        if (items.length && !analysisOutcome(items)) {
+          void watchAnalysis(detailId, items[0].analysisRunId);
+          void reloadDataset().catch((error) => setRefreshError(error instanceof Error ? error.message : "资料包刷新失败"));
+        }
       } catch (error) {
         if (alive) setPollingErrors((current) => ({ ...current, [detailId]: error instanceof Error ? error.message : "无法读取分析状态" }));
-      } finally {
         if (alive) timer = setTimeout(() => void tick(), 2_000);
       }
     };
@@ -1172,7 +1202,7 @@ function MeetingsPage({
       alive = false;
       clearTimeout(timer);
     };
-  }, [detailId, readTasks, setPollingErrors, setTaskSnapshots]);
+  }, [detailId, detail?.status, detail?.version, readTasks, setPollingErrors, setTaskSnapshots, watchAnalysis, reloadDataset, setRefreshError]);
 
   const liveRunTasks = detailId ? selectAnalysisRunTasks(taskSnapshots[detailId] ?? []) : [];
 
@@ -1270,13 +1300,10 @@ function MeetingsPage({
         }
         setCreatedExceptionReason(latest.pdf_exception_reason?.trim() || values.pdfExceptionReason.trim());
       }
-      setSubmitStage("分析任务已进入后台队列，正在处理…");
+      setSubmitStage("资料已上传，正在提交分析…");
       const analysis = await analyzeMeetingPackage(createdId);
       resetCreateDialog();
-      message.success(
-        `分析任务已进入后台队列，完成后会自动提示。资料包编号：${createdId}`,
-        4,
-      );
+      message.success({ key: `analysis-${createdId}`, content: "分析已提交，完成后会自动提示" });
       void watchAnalysis(createdId, analysis.analysis_run.id);
       void reloadDataset().catch((error) => {
         setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
@@ -1456,6 +1483,7 @@ function MeetingsPage({
   };
 
   const triggerAnalysis = async (meeting: MeetingPackage) => {
+    if (analysisBusyId || meeting.status === "分析中") return;
     const meetingId = meeting.id;
     setAnalysisBusyId(meetingId);
     try {
@@ -1465,12 +1493,10 @@ function MeetingsPage({
       }
       const result = await analyzeMeetingPackage(meetingId, !detailNeedsException);
       setDetail(undefined);
-      message.success(
-        result.cancelled_runs
-          ? `已停止 ${result.cancelled_runs} 个进行中的分析任务，新分析已进入后台队列`
-          : "分析任务已进入后台队列，完成后会自动提示",
-        4,
-      );
+      message.success({
+        key: `analysis-${meetingId}`,
+        content: result.cancelled_runs ? "已停止旧任务，重新分析中" : "分析已提交，完成后会自动提示",
+      });
       void watchAnalysis(meetingId, result.analysis_run.id);
       void reloadDataset().catch((error) => {
         setRefreshError(error instanceof Error ? error.message : "列表刷新失败");
@@ -1964,11 +1990,17 @@ function MeetingsPage({
                 type="primary"
                 icon={<PlayCircleOutlined />}
                 loading={analysisBusyId === detail.id}
-                disabled={!detail.materials.length || Boolean(detailNeedsException && !exceptionDraft?.text.trim())}
+                disabled={!detail.materials.length || detail.status === "分析中" || Boolean(supplementBusyId) || Boolean(detailNeedsException && !exceptionDraft?.text.trim())}
                 onClick={() => void triggerAnalysis(detail)}
               >
-                {detailNeedsException ? "确认无 PDF 并启动分析" : "启动／重跑AI分析"}
+                {detail.status === "分析中" ? "分析进行中" : detailNeedsException ? "确认无 PDF 并启动分析" :
+                  liveRunTasks.length ? "重新分析" : "启动 AI 分析"}
               </Button>
+              {detail.status === "待身份校验" || detail.status === "待意向确认" ? (
+                <Button onClick={() => onNavigate(detail.status === "待身份校验" ? "speakers" : "insights", detail.id)}>
+                  {detail.status === "待身份校验" ? "核对本次说话人" : "核对本次意向"}
+                </Button>
+              ) : null}
               {detail.status === "分析中" ? (
                 <Button
                   danger
@@ -2099,13 +2131,19 @@ function SpeakersPage({
         delete next[speaker.id];
         return next;
       });
-      await reloadDataset();
       setReviewedSpeakerIds((current) => {
         const next = new Map(current);
         next.delete(speaker.id);
         return next;
       });
-      message.success(`${speaker.speakerCode} 身份已确认`);
+      const refreshed = await reloadDataset().catch(() => undefined);
+      if (!refreshed?.speakers.some((entry) => entry.id === speaker.id && entry.confirmed)) {
+        message.warning("身份已提交，请刷新页面核对最新状态");
+        return;
+      }
+      const next = refreshed.speakers.find((entry) => entry.meetingId === speaker.meetingId && !entry.confirmed);
+      setActiveSpeakerId((current) => current === activeSpeakerId ? next?.id ?? speaker.id : current);
+      message.success({ key: "speaker-confirm", content: `${speaker.alias} 身份已确认`, duration: 1.5 });
     } catch (error) {
       showWriteError(error, "确认说话人身份");
     } finally {
@@ -2126,6 +2164,10 @@ function SpeakersPage({
   const [speakerBusyId, setSpeakerBusyId] = useState<
     string | "merge" | "split"
   >();
+  const writing = Boolean(confirmBusyId || speakerBusyId);
+  const mergeIds = scopedSpeakers
+    .filter((item) => selectedMergeIds.has(item.id) && !item.confirmed && item.id !== activeSpeaker?.id)
+    .map((item) => item.id);
 
   const toggleMergeSelect = (id: string) => {
     setSelectedMergeIds((current) => {
@@ -2140,13 +2182,13 @@ function SpeakersPage({
   };
 
   const handleMerge = async () => {
-    if (!activeSpeaker || !meetingId || !selectedMergeIds.size) return;
+    if (!activeSpeaker || !meetingId || writing || !mergeIds.length) return;
     setSpeakerBusyId("merge");
     try {
       await mergeSpeakers({
         packageId: meetingId,
         keepSpeakerId: activeSpeaker.id,
-        mergeSpeakerIds: [...selectedMergeIds],
+        mergeSpeakerIds: mergeIds,
       });
       setMergeMode(false);
       setSelectedMergeIds(new Set());
@@ -2197,7 +2239,7 @@ function SpeakersPage({
         <Space wrap>
           <Button
             icon={<MergeOutlined />}
-            disabled={!scopedSpeakers.length || splitOpen}
+            disabled={writing || scopedSpeakers.length < 2 || splitOpen}
             onClick={() => {
               setMergeMode((current) => !current);
               setSelectedMergeIds(new Set());
@@ -2211,17 +2253,24 @@ function SpeakersPage({
               danger
               loading={speakerBusyId === "merge"}
               disabled={
-                !activeSpeaker || !selectedMergeIds.size
+                writing || !activeSpeaker || !mergeIds.length
               }
               onClick={() => void handleMerge()}
             >
-              合并 {selectedMergeIds.size} 个到「{activeSpeaker?.speakerCode ?? ""}」
+              合并 {mergeIds.length} 个到「{activeSpeaker?.speakerCode ?? ""}」
             </Button>
           ) : null}
           <Select
             value={meetingId}
             placeholder="选择会议资料包"
-            onChange={(id) => { setSplitSpeakerId(undefined); onMeetingChange(id); }}
+            disabled={writing}
+            onChange={(id) => {
+              setSplitSpeakerId(undefined);
+              setActiveSpeakerId(undefined);
+              setMergeMode(false);
+              setSelectedMergeIds(new Set());
+              onMeetingChange(id);
+            }}
             options={availableMeetings.map((meeting) => ({
               value: meeting.id,
               label: meeting.title,
@@ -2230,10 +2279,10 @@ function SpeakersPage({
           />
           <Button
             type="primary"
-            disabled={!meetingId || pending > 0 || !scopedSpeakers.length}
+            disabled={writing || !meetingId || pending > 0 || !scopedSpeakers.length}
             onClick={() => onNavigate("insights", meetingId)}
           >
-            进入洞察确认 <ArrowRightOutlined />
+            进入意向确认 <ArrowRightOutlined />
           </Button>
         </Space>
       </div>
@@ -2242,7 +2291,7 @@ function SpeakersPage({
         <Card className="content-card speaker-list-panel">
           <SectionHeading eyebrow="DIARIZATION" title="说话人片段" />
           <div className="speaker-list">
-            {scopedSpeakers.map((speaker) => (
+            {scopedSpeakers.map((speaker, index) => (
               <button
                 type="button"
                 key={speaker.id}
@@ -2250,7 +2299,8 @@ function SpeakersPage({
                   activeSpeaker?.id === speaker.id ? "is-active" : ""
                 } ${mergeMode ? "is-merging" : ""}`}
                 aria-label={`选择${speaker.speakerCode}片段`}
-                aria-pressed={activeSpeaker?.id === speaker.id}
+                aria-pressed={mergeMode ? mergeIds.includes(speaker.id) : activeSpeaker?.id === speaker.id}
+                disabled={writing || (mergeMode && (speaker.id === activeSpeaker?.id || speaker.confirmed))}
                 title={speaker.speakerCode}
                 onClick={() =>
                   mergeMode
@@ -2259,18 +2309,13 @@ function SpeakersPage({
                 }
               >
                 {mergeMode ? (
-                  <Checkbox
-                    checked={selectedMergeIds.has(speaker.id)}
-                    disabled={speaker.id === activeSpeaker?.id}
-                    onClick={(event) => event.stopPropagation()}
-                    onChange={() => toggleMergeSelect(speaker.id)}
-                  />
+                  <span aria-hidden="true">{mergeIds.includes(speaker.id) ? "☑" : "☐"}</span>
                 ) : null}
                 <div className="speaker-avatar">
-                  {speaker.speakerCode.replace("Speaker ", "")}
+                  {speaker.speakerCode.length > 11 ? index + 1 : speaker.speakerCode.replace("Speaker ", "")}
                 </div>
                 <div className="speaker-list-item__meta">
-                  <strong>{speaker.speakerCode}</strong>
+                  <strong>{speaker.confirmed ? speaker.alias : speaker.speakerCode}</strong>
                   <span>{speaker.timeRange}</span>
                 </div>
                 {speaker.confirmed ? (
@@ -2312,7 +2357,7 @@ function SpeakersPage({
                 size="small"
                 icon={<ScissorOutlined />}
                 loading={speakerBusyId === "split"}
-                disabled={mergeMode || !details?.segments?.length}
+                disabled={writing || mergeMode || !details?.segments?.length}
                 onClick={() => openSplit(activeSpeaker.id)}
               >
                 拆分此说话人
@@ -2407,7 +2452,7 @@ function SpeakersPage({
                 loading={confirmBusyId === activeSpeaker.id}
                 disabled={
                   activeSpeaker.confirmed ||
-                  Boolean(confirmBusyId) ||
+                  writing || mergeMode ||
                   !(reviewedSpeakerIds.get(activeSpeaker.id) === activeSpeaker.version)
                 }
                 onClick={() => void confirmIdentity(activeSpeaker)}
@@ -2701,11 +2746,40 @@ function EvaluationPage({
   );
 }
 
+type ReviewFilter = "全部" | IntentStatus | "需逐条复核" | "待补齐" | "可批量复核";
+
+function isPendingReview(item: IntentObservation) {
+  return item.status === "AI草稿" || item.status === "待确认";
+}
+
+function reviewCategory(item: IntentObservation, source: Evidence | undefined) {
+  if (!isPendingReview(item)) return undefined;
+  if (intentConfirmationIssue(item, source)) return "待补齐";
+  return intentConfirmationRisks(item).length ? "需逐条复核" : "可批量复核";
+}
+
+function matchesReviewFilter(
+  item: IntentObservation,
+  source: Evidence | undefined,
+  status: ReviewFilter,
+  query: string,
+) {
+  if (status !== "全部" && item.status !== status && reviewCategory(item, source) !== status) {
+    return false;
+  }
+  return !query || [
+    item.customer, item.technology, item.platform, item.functionName, item.blocker,
+    item.customerProject, item.person, source?.quote, source?.meetingTitle,
+  ].join(" ").toLowerCase().includes(query);
+}
+
 export function InsightsPage({
   intents,
   evidence,
   taxonomy,
   meetingId,
+  meetings,
+  onNavigate,
   onEvidence,
   reloadDataset,
 }: {
@@ -2713,12 +2787,16 @@ export function InsightsPage({
   evidence: Evidence[];
   taxonomy: PlatformTaxonomy;
   meetingId?: string;
+  meetings: MeetingPackage[];
+  onNavigate: NavigateTo;
   onEvidence: OpenEvidence;
   reloadDataset: ReloadDataset;
 }) {
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
-  const [statusFilter, setStatusFilter] = useState<"全部" | IntentStatus>("全部");
+  const [statusFilter, setStatusFilter] = useState<ReviewFilter>("全部");
   const [query, setQuery] = useState("");
+  const searchTerm = query.trim().toLowerCase();
+  const [page, setPage] = useState(1);
   const [editing, setEditing] = useState<IntentObservation | undefined>();
   const [savingEdit, setSavingEdit] = useState(false);
   const [activeWriteAction, setActiveWriteAction] = useState<
@@ -2728,6 +2806,7 @@ export function InsightsPage({
   const [reviewing, setReviewing] = useState<IntentObservation>();
   const [reviewNote, setReviewNote] = useState("");
   const [reviewError, setReviewError] = useState("");
+  const [batchError, setBatchError] = useState("");
   const [platformDraft, setPlatformDraft] = useState<
     PlatformCascadeSelection & {
       level2NewValue?: string;
@@ -2760,10 +2839,6 @@ export function InsightsPage({
         ?.values.find((item) => item.id === platformDraft.level3ValueId)?.name;
     return [technology.name, level2, level3].filter(Boolean).join(" / ");
   }, [platformDraft, taxonomy]);
-  const meetingByEvidence = useMemo(
-    () => new Map(evidence.map((item) => [item.id, item.meetingId])),
-    [evidence],
-  );
   const evidenceById = useMemo(
     () => new Map(evidence.map((item) => [item.id, item])),
     [evidence],
@@ -2773,26 +2848,30 @@ export function InsightsPage({
       meetingId
         ? intents.filter(
             (item) =>
-              (item.meetingId ?? meetingByEvidence.get(item.evidenceId)) ===
+              (item.meetingId ?? evidenceById.get(item.evidenceId)?.meetingId) ===
               meetingId,
           )
         : intents,
-    [intents, meetingByEvidence, meetingId],
+    [intents, evidenceById, meetingId],
   );
-  const filtered = useMemo(() => scopedIntents.filter((item) => {
-    const matchesStatus =
-      statusFilter === "全部" ? true : item.status === statusFilter;
-    const haystack = [
-      item.customer,
-      item.technology,
-      item.platform,
-      item.functionName,
-      item.blocker,
-    ]
-      .join(" ")
-      .toLowerCase();
-    return matchesStatus && haystack.includes(query.toLowerCase());
-  }), [scopedIntents, query, statusFilter]);
+  const meeting = meetings?.find((item) => item.id === meetingId);
+  const filtered = useMemo(() => scopedIntents.filter(
+    (item) => matchesReviewFilter(item, evidenceById.get(item.evidenceId), statusFilter, searchTerm),
+  ), [scopedIntents, evidenceById, searchTerm, statusFilter]);
+  const pendingCount = useMemo(() => filtered.filter(isPendingReview).length, [filtered]);
+  const nextReviewIds = useMemo(() => {
+    if (!reviewing) return [];
+    const scope = reviewing.meetingId ?? evidenceById.get(reviewing.evidenceId)?.meetingId;
+    if (!scope) return [];
+    const index = filtered.findIndex((item) => item.id === reviewing.id);
+    if (index < 0) return [];
+    return [...filtered.slice(index + 1), ...filtered.slice(0, index)].filter((item) => {
+      const source = evidenceById.get(item.evidenceId);
+      if (reviewing.adoptionScopeKey && reviewing.adoptionScopeKey === item.adoptionScopeKey
+        && reviewing.adoptionStage !== item.adoptionStage) return false;
+      return isPendingReview(item) && source?.meetingId === scope && !intentConfirmationIssue(item, source);
+    }).map((item) => item.id);
+  }, [reviewing, filtered, evidenceById]);
   const selectableIntents = useMemo(
     () => filtered.filter((item) => item.status !== "已确认"),
     [filtered],
@@ -2806,13 +2885,14 @@ export function InsightsPage({
   const selectedFilteredIds = selectedRowKeys.filter((id) => selectableIds.has(id));
   if (selectedFilteredIds.length < selectedRowKeys.length) {
     setSelectedRowKeys(selectedFilteredIds);
+    setBatchError("");
   }
 
   const applyAction = useCallback(
     async (
       ids: string[],
       action: "confirm" | "return" | "unknown",
-      manualReview?: { version: number; note: string },
+      manualReview?: { version: number; note: string; nextIds?: string[] },
     ) => {
       if (writeInFlight.current) return;
       const { targets, missingIds } = resolveRequestedItems(
@@ -2832,6 +2912,7 @@ export function InsightsPage({
           ) {
             throw new Error("意向内容已更新，请关闭复核窗口后重新核对");
           }
+          if (!manualReview) assertConsistentMeetingStages(targets);
           for (const item of targets) {
             preparedNote = prepareIntentConfirmation(
               item,
@@ -2844,12 +2925,13 @@ export function InsightsPage({
         } catch (error) {
           const reason = error instanceof Error ? error.message : "意向确认校验失败";
           if (manualReview) setReviewError(reason);
-          else message.error(reason);
+          else setBatchError(reason);
           return;
         }
       }
 
       writeInFlight.current = true;
+      setBatchError("");
       setActiveWriteAction(action);
       try {
         const persistenceResults = await Promise.allSettled(
@@ -2860,7 +2942,8 @@ export function InsightsPage({
         const unknownWrites = persistenceResults.filter(
           (result) => result.status === "rejected" && result.reason instanceof WriteOutcomeUnknownError,
         ).length;
-        if (manualReview && (successCount || unknownWrites)) setReviewing(undefined);
+        const continueReview = manualReview?.nextIds && successCount > 0 && !failedWrites;
+        if (manualReview && !continueReview && (successCount || unknownWrites)) setReviewing(undefined);
         if (manualReview && failedWrites && !unknownWrites) {
           const failed = persistenceResults.find((result) => result.status === "rejected");
           setReviewError(
@@ -2876,8 +2959,29 @@ export function InsightsPage({
           message.warning(outcomes.join("。"), 6);
         }
         setSelectedRowKeys([]);
-        await reloadDataset();
+        const refreshed = await reloadDataset();
         if (unknownWrites) return;
+        if (continueReview && manualReview?.nextIds) {
+          const updated = new Map(refreshed.intents.map((item) => [item.id, item]));
+          const sources = new Map(refreshed.evidence.map((item) => [item.id, item]));
+          const current = targets[0];
+          if (updated.get(current.id)?.status !== "已确认") {
+            setReviewing(undefined);
+            message.warning("已收到确认回执，请刷新后核对该条状态");
+            return;
+          }
+          const scope = current.meetingId ?? evidenceById.get(current.evidenceId)?.meetingId;
+          const next = manualReview.nextIds.map((id) => updated.get(id)).find((item) => {
+            if (!item || !isPendingReview(item)) return false;
+            const source = sources.get(item.evidenceId);
+            return source?.meetingId === scope && !intentConfirmationIssue(item, source)
+              && matchesReviewFilter(item, source, statusFilter, searchTerm);
+          });
+          setReviewNote("");
+          setReviewError("");
+          setReviewing(next);
+          if (next) return;
+        }
         const actionMessage =
           action === "confirm"
             ? `已确认 ${successCount} 条意向`
@@ -2898,6 +3002,7 @@ export function InsightsPage({
           message.success(actionMessage);
         }
       } catch (error) {
+        if (manualReview) setReviewing(undefined);
         const reason =
           error instanceof Error ? error.message : "本地API暂不可用";
         message.error(`操作后刷新失败：${reason}。请重新加载页面核对`);
@@ -2906,7 +3011,7 @@ export function InsightsPage({
         setActiveWriteAction(undefined);
       }
     },
-    [evidenceById, reloadDataset, scopedIntents, selectableIntents],
+    [evidenceById, reloadDataset, scopedIntents, selectableIntents, searchTerm, statusFilter],
   );
 
   const openConfirmationReview = (item: IntentObservation) => {
@@ -2944,11 +3049,12 @@ export function InsightsPage({
       }
       setEditing(undefined);
       setPlatformDraftDirty(false);
-      message.success(
-        platformDraftDirty
+      message.success({
+        key: "intent-edit",
+        content: platformDraftDirty
           ? "修改与平台路径已保存；新增内容将在本条意向正式确认后生效"
           : "修改已写入服务端并校验，等待正式确认",
-      );
+      });
     } catch (error) {
       showWriteError(error, "保存意向修改");
     } finally {
@@ -3067,8 +3173,29 @@ export function InsightsPage({
     },
     {
       title: "确认状态",
+      fixed: "right",
       width: 104,
-      render: (_, item) => <StatusTag value={item.status} />,
+      render: (_, item) => {
+        const source = evidenceById.get(item.evidenceId);
+        const issue = isPendingReview(item) ? intentConfirmationIssue(item, source) : undefined;
+        const scope = item.meetingId ?? source?.meetingId;
+        return (
+          <div className="table-stack">
+            <StatusTag value={item.status} />
+            {issue && !item.identityConfirmed && scope ? (
+              <Button size="small" type="link" disabled={Boolean(activeWriteAction)}
+                onClick={() => onNavigate("speakers", scope)}>核对身份</Button>
+            ) : issue && item.meetingAdoptionStage && item.meetingAdoptionStage !== item.adoptionStage ? (
+              <Button size="small" type="link" disabled={Boolean(activeWriteAction)}
+                title={issue.reason} onClick={() => openEditing(item)}>核定阶段</Button>
+            ) : issue ? (
+              <small title={issue.reason}>{issue.label}</small>
+            ) : isPendingReview(item) && intentConfirmationRisks(item).length ? (
+              <small>需逐条复核</small>
+            ) : null}
+          </div>
+        );
+      },
     },
     {
       title: "操作",
@@ -3086,14 +3213,16 @@ export function InsightsPage({
           >
             证据
           </Button>
-          <Button type="link" size="small" onClick={() => openEditing(item)}>
+          <Button type="link" size="small" disabled={Boolean(activeWriteAction)} onClick={() => openEditing(item)}>
             修改
           </Button>
           <Button
             type="link"
             size="small"
             className="intent-row-actions__confirm"
-            disabled={item.status === "已确认" || Boolean(activeWriteAction)}
+            title={intentConfirmationIssue(item, evidenceById.get(item.evidenceId))?.reason}
+            disabled={item.status === "已确认" || Boolean(activeWriteAction)
+              || Boolean(intentConfirmationIssue(item, evidenceById.get(item.evidenceId)))}
             onClick={() => openConfirmationReview(item)}
           >
             确认
@@ -3107,13 +3236,16 @@ export function InsightsPage({
     <div className="page-stack">
       <div className="confirmation-principle">
         <SafetyCertificateOutlined />
-        <div>
-          <strong>当前显示的是AI建议，不是正式结论</strong>
-          <span>
-            产品规划负责人确认后才进入看板；未知与证据不足不会被自动归为中立或不支持。
+        <div className="intent-review-summary">
+          <strong>{meeting?.title ?? (meetingId ? "当前会议" : "全部会议")}</strong>
+          <span aria-live="polite">
+            当前筛选共 {filtered.length} 条，待核对 {pendingCount} 条（AI草稿和待确认）
           </span>
         </div>
-        {meetingId ? <Tag color="blue">当前资料包：{meetingId}</Tag> : null}
+        {scopedIntents.some((item) => item.status === "已确认") ? (
+          <Button size="small" disabled={Boolean(activeWriteAction)}
+            onClick={() => onNavigate("customer", meetingId)}>查看客户看板</Button>
+        ) : null}
       </div>
 
       <Card className="content-card table-card insights-table-card">
@@ -3121,16 +3253,18 @@ export function InsightsPage({
           <Space wrap>
             <Input
               prefix={<SearchOutlined />}
-              placeholder="搜索客户、技术、平台或卡点"
+              placeholder="搜索客户、项目、技术、人员或原文"
+              aria-label="搜索意向和证据原文"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => { setQuery(event.target.value); setPage(1); }}
               allowClear
               className="search-input"
             />
             <Select
               value={statusFilter}
-              onChange={setStatusFilter}
-              options={["全部", "AI草稿", "待确认", "已确认", "退回补充", "无法判断"].map(
+              aria-label="筛选复核条件或状态"
+              onChange={(value: ReviewFilter) => { setStatusFilter(value); setPage(1); }}
+              options={["全部", "需逐条复核", "可批量复核", "待补齐", "AI草稿", "待确认", "已确认", "退回补充", "无法判断"].map(
                 (value) => ({ value, label: value }),
               )}
               prefix={<FilterOutlined />}
@@ -3166,12 +3300,13 @@ export function InsightsPage({
             </Button>
           </Space>
         </div>
+        {batchError ? <p role="alert" className="intent-batch-error">{batchError}</p> : null}
         <Table
           rowKey="id"
           tableLayout="fixed"
           rowSelection={{
             selectedRowKeys: selectedFilteredIds,
-            onChange: (keys) => setSelectedRowKeys(keys.map(String)),
+            onChange: (keys) => { setSelectedRowKeys(keys.map(String)); setBatchError(""); },
             getCheckboxProps: (record) => ({
               disabled:
                 record.status === "已确认" || Boolean(activeWriteAction),
@@ -3180,7 +3315,12 @@ export function InsightsPage({
           }}
           columns={columns}
           dataSource={filtered}
-          pagination={{ pageSize: 7 }}
+          pagination={{
+            current: Math.min(page, Math.ceil(filtered.length / 7) || 1),
+            onChange: setPage,
+            pageSize: 7,
+            showSizeChanger: false,
+          }}
           scroll={{ x: 1220 }}
         />
       </Card>
@@ -3200,6 +3340,20 @@ export function InsightsPage({
         title="逐条人工复核"
         okText="确认并写入"
         cancelText="取消"
+        footer={(_, { CancelBtn, OkBtn }) => (
+          <Space wrap>
+            <CancelBtn />
+            <OkBtn />
+            {reviewing && nextReviewIds.length > 0 ? (
+              <Button type="primary"
+                disabled={!reviewNote.trim() || Boolean(activeWriteAction)}
+                onClick={() => void applyAction([reviewing.id], "confirm", {
+                  version: reviewing.version, note: reviewNote, nextIds: nextReviewIds,
+                })}>确认并看下一条</Button>
+            ) : null}
+          </Space>
+        )}
+        okType={nextReviewIds.length ? "default" : "primary"}
         confirmLoading={activeWriteAction === "confirm"}
         okButtonProps={{ disabled: !reviewNote.trim() || Boolean(activeWriteAction) }}
         cancelButtonProps={{ disabled: Boolean(activeWriteAction) }}
@@ -3219,8 +3373,9 @@ export function InsightsPage({
         }}
       >
         {reviewing ? (
-          <div className="edit-intent-form">
+          <div className="edit-intent-form" key={reviewing.id}>
             <strong>{reviewing.customer} · {reviewing.technology} · {reviewing.platform}</strong>
+            <span>{evidenceById.get(reviewing.evidenceId)?.meetingTitle} · {reviewing.customerProject}</span>
             {intentConfirmationRisks(reviewing).length ? (
               <div role="note">
                 {intentConfirmationRisks(reviewing).map((risk) => (
@@ -3245,6 +3400,7 @@ export function InsightsPage({
             <label>
               复核理由
               <Input.TextArea
+                autoFocus
                 aria-label="复核理由"
                 value={reviewNote}
                 onChange={(event) => {
@@ -3326,6 +3482,9 @@ export function InsightsPage({
             </label>
             <label>
               客户技术采用阶段
+              {editing.meetingAdoptionStage && !platformDraftDirty ? (
+                <span className="platform-draft-note">本场同一客户、技术、平台和项目已确认“{editing.meetingAdoptionStage}”。</span>
+              ) : null}
               <Select
                 value={editing.adoptionStage}
                 onChange={(value) =>
@@ -4093,10 +4252,12 @@ export function CompetitionPage({
 }
 
 function CustomerPage({
+  initialCustomer,
   intents,
   dictionaries,
   onEvidence,
 }: {
+  initialCustomer?: string;
   intents: FormalIntentStatus[];
   dictionaries: DictionaryCollection;
   onEvidence: OpenEvidence;
@@ -4109,7 +4270,7 @@ function CustomerPage({
       ? active
       : Array.from(new Set(intents.map((item) => item.customer)));
   }, [dictionaries.customers, intents]);
-  const [requestedCustomer, setRequestedCustomer] = useState("客户A");
+  const [requestedCustomer, setRequestedCustomer] = useState(initialCustomer ?? "客户A");
   const customer = customers.includes(requestedCustomer)
     ? requestedCustomer
     : customers[0] ?? "";
@@ -4944,11 +5105,23 @@ function IntentBaoShell() {
   const { user, logout } = useAuth();
   const [activeView, setActiveView] = useState<ViewKey>("overview");
   const [collapsed, setCollapsed] = useState(false);
-  const [dataset, setDataset] = useState<MvpDataset | null>(null);
+  const [loadedDataset, setDataset] = useState<MvpDataset | null>(null);
   const [source, setSource] = useState<DataSourceMode>("loading");
   const [loadError, setLoadError] = useState("");
   const [evidenceSelection, setEvidenceSelection] = useState<EvidenceSelection>();
   const [activePackageId, setActivePackageId] = useState<string>();
+
+  const reloadDataset = useMemo(() => latestRefresh(loadBootstrapDataset, (data) => {
+    setDataset(data);
+    setSource("api");
+    setLoadError("");
+  }), []);
+  const analysisMonitor = useAnalysisMonitor(loadedDataset?.meetings ?? [], reloadDataset);
+  const { taskSnapshots } = analysisMonitor;
+  const dataset = useMemo(() => loadedDataset && ({
+    ...loadedDataset,
+    meetings: loadedDataset.meetings.map((meeting) => withAnalysisProgress(meeting, taskSnapshots[meeting.id])),
+  }), [loadedDataset, taskSnapshots]);
 
   const scopes = [...new Set(dataset?.meetings.map((item) => item.dataClass))].sort();
   const scopeLabel = source === "loading" ? "数据加载中" : scopes.length > 1
@@ -4981,13 +5154,6 @@ function IntentBaoShell() {
   const openEvidence = useCallback<OpenEvidence>((evidenceId, statusKey, historyId) => {
     if (evidenceId) setEvidenceSelection({ evidenceId, statusKey, historyId });
   }, []);
-
-  const reloadDataset = useMemo(() => latestRefresh(loadBootstrapDataset, (data) => {
-    setDataset(data);
-    setSource("api");
-    setLoadError("");
-  }), []);
-  const analysisMonitor = useAnalysisMonitor(dataset?.meetings ?? [], reloadDataset);
 
   const handleDatasetLoadError = useCallback((error: unknown) => {
     if (error instanceof ApiClientError && error.status === 401) return;
@@ -5096,6 +5262,8 @@ function IntentBaoShell() {
       case "insights":
         return (
           <InsightsPage
+            meetings={dataset.meetings}
+            onNavigate={navigateTo}
             intents={dataset.intents}
             evidence={dataset.evidence}
             taxonomy={dataset.platformTaxonomy}
@@ -5126,6 +5294,7 @@ function IntentBaoShell() {
       case "customer":
         return (
           <CustomerPage
+            initialCustomer={dataset.meetings.find((item) => item.id === activePackageId)?.customer}
             intents={dataset.formalIntents}
             dictionaries={dataset.dictionaries}
             onEvidence={openEvidence}
@@ -5321,6 +5490,7 @@ function IntentBaoShell() {
       <EvidenceDrawer
         open={Boolean(evidenceSelection)}
         evidence={evidence}
+        canPreview={user.role === "admin" || user.role === "user"}
         decision={decision}
         history={evidenceHistory}
         onClose={() => setEvidenceSelection(undefined)}

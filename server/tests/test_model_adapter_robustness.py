@@ -231,3 +231,75 @@ def test_analyze_raises_combined_error_after_all_attempts_fail() -> None:
     message = str(raised.value)
     assert "意向抽取失败" in message
     assert "结构契约" in message
+
+
+def test_compact_catalog_keeps_technology_ownership_and_preserves_duplicate_names():
+    from app.model_adapters import _platform_catalog
+    master = {
+        "technologies": [{"id": "a"}, {"id": "b"}],
+        "platforms": [
+            {"id": "P1", "name": "通用"},
+            {"id": "a1", "name": "32 UHD", "technology_id": "a"},
+            {"id": "b1", "name": "32 UHD", "technology_id": "b"},
+            {"id": "a2", "name": "重复项", "technology_id": "a"},
+            {"id": "a3", "name": "重复项", "technology_id": "a"},
+        ],
+    }
+    catalog, refs = _platform_catalog(master)
+    assert refs == {"P2": {"a": "a1", "b": "b1"}}
+    assert {row["id"] for row in catalog["platforms"]} == {"P1", "P2", "a2", "a3"}
+    assert len(master["platforms"]) == 5
+
+
+@pytest.mark.parametrize("quote,ref,expected", [
+    ("认可32 UHD", None, "b1"), ("认可132 UHD", None, None),
+    ("客户讨论了32 UHD和27 QHD", None, None), ("认可32 UHD", "P1", "b1"),
+    ("客户无明确规格", "P2", None),
+])
+def test_resolve_platform_from_quote_or_local_reference(quote, ref, expected):
+    ctx = _context()
+    ctx.master_data = {
+        "technologies": [{"id": "a"}, {"id": "b"}],
+        "platforms": [
+            {"id": "a1", "name": "32 UHD", "technology_id": "a"},
+            {"id": "b1", "name": "32 UHD", "technology_id": "b"},
+            {"id": "a2", "name": "24 FHD", "technology_id": "a"},
+            {"id": "b2", "name": "27 QHD", "technology_id": "b"},
+        ],
+    }
+    response = json.loads(_valid_content())
+    response["observations"][0].update(technology_id="b", generic_platform_id=ref, quote=quote)
+    result = _adapter(httpx.MockTransport(lambda _: _ok_response(json.dumps(response)))).analyze(ctx)
+    assert result["observations"][0]["generic_platform_id"] == expected
+
+
+@pytest.mark.parametrize("material_type,content", [
+    ("人工纪要", "采购周工：请尽快安排样品验证。\n研发黄工：信号质量还要继续评估。"),
+    ("转写片段", "[00:00:07.000-00:00:13.000] 研发黄工：信号质量还要继续评估。"),
+    ("转写稿", "产品负责人：希望将新方案纳入规划。"),
+])
+def test_short_signed_speech_always_uses_verbatim_content(material_type, content):
+    ctx = _context()
+    ctx.material_summaries[0].update(type=material_type, content=content)
+    messages = _adapter(httpx.MockTransport(lambda _: _ok_response(_valid_content())))._build_messages(ctx)
+    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+    material, = payload["materials"]
+    assert material["source_ref"] == "S1"
+    assert material.get("content") == content
+    assert "utterances" not in material
+    assert "@Q" not in messages[0]["content"]
+    assert ctx.material_summaries[0]["content"] == content
+
+
+@pytest.mark.parametrize("content", [
+    "甲：同意安排下周的产品评审。\n乙：同意安排下周的产品评审。",
+    "乙：同意安排下周的产品评审。稍后再讨论。",
+    "甲：原文带有@Q1这样的标记。",
+    "无署名的条目不生成短编号。",
+])
+def test_verbatim_prompt_preserves_ambiguous_source_and_free_text(content):
+    ctx = _context()
+    ctx.material_summaries[0]["content"] = content
+    messages = _adapter(httpx.MockTransport(lambda _: _ok_response(_valid_content())))._build_messages(ctx)
+    payload = json.loads(messages[1]["content"].split("\n", 1)[1])
+    assert payload["materials"][0]["content"] == content

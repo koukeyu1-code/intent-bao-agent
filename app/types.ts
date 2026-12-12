@@ -179,6 +179,8 @@ export interface IntentObservation {
   id: string;
   version: number;
   meetingId?: string;
+  adoptionScopeKey?: string;
+  meetingAdoptionStage?: AdoptionStage;
   customer: string;
   technology: string;
   technologyId?: string;

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox } from "antd";
-import { loadSpeakerDetail, loadSpeakerSegmentAudio, type SpeakerSegmentDetail } from "./api-client";
+import { loadEvidenceAudio, loadSpeakerDetail, loadSpeakerSegmentAudio, type SpeakerSegmentDetail } from "./api-client";
 
 interface SpeakerDetails {
   speakerId: string;
@@ -38,11 +38,11 @@ function clipTime(ms: number) {
   return ms % 1000 ? `${time}.${String(ms % 1000).padStart(3, "0")}` : time;
 }
 
-export function SpeakerClipPlayback({ speakerId, segmentId, onClose }: {
-  speakerId: string;
-  segmentId: string;
-  onClose: () => void;
-}) {
+type ClipSource =
+  | { speakerId: string; segmentId: string; evidenceId?: never }
+  | { evidenceId: string; speakerId?: never; segmentId?: never };
+
+export function SpeakerClipPlayback({ speakerId, segmentId, evidenceId, onClose }: ClipSource & { onClose: () => void }) {
   const player = useRef<HTMLAudioElement>(null);
   const [phase, setPhase] = useState<"loading" | "ready" | "ended" | "error">("loading");
   const [hint, setHint] = useState("");
@@ -53,7 +53,10 @@ export function SpeakerClipPlayback({ speakerId, segmentId, onClose }: {
     if (!audio) return;
     const controller = new AbortController();
     let url: string | undefined;
-    void loadSpeakerSegmentAudio(speakerId, segmentId, controller.signal).then(async (blob) => {
+    const request = evidenceId !== undefined
+      ? loadEvidenceAudio(evidenceId, controller.signal)
+      : loadSpeakerSegmentAudio(speakerId, segmentId, controller.signal);
+    void request.then(async (blob) => {
       if (controller.signal.aborted) return;
       url = URL.createObjectURL(blob);
       audio.src = url;
@@ -82,7 +85,7 @@ export function SpeakerClipPlayback({ speakerId, segmentId, onClose }: {
         URL.revokeObjectURL(url);
       }
     };
-  }, [speakerId, segmentId, attempt]);
+  }, [speakerId, segmentId, evidenceId, attempt]);
 
   return <div className="speaker-clip-player">
     <audio ref={player} aria-label="片段原音" controls preload="none" hidden={phase === "loading" || phase === "error"}

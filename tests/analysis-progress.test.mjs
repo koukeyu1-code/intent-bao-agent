@@ -195,3 +195,27 @@ test("long-running tasks have no frontend deadline and display durable batch, fi
   assert.match(progress, /meeting.wav/);
   assert.match(progress, /重试 2 次/);
 });
+
+test("meeting progress uses only the latest active tasks and never replaces server conclusions", async () => {
+  const { withAnalysisProgress } = await import("../app/analysis-progress.ts");
+  const meeting = { id: "meeting-1", status: "分析中", currentStep: "文件预检", progress: 1 };
+  const newTask = { analysisRunCreatedAt: "2026-10-11", analysisRunStatus: "运行中" };
+  const current = [
+    task("new", "不适用", { ...newTask, stageOrder: 1, progress: 0 }),
+    task("new", "处理中", newTask),
+    task("prior", "已完成", { analysisRunCreatedAt: "2026-10-10" }),
+    task("different", "已完成", { packageId: "other", analysisRunCreatedAt: "2026-11-11" }),
+  ];
+  assert.deepEqual(withAnalysisProgress(meeting, current), { ...meeting, currentStep: "意向抽取", progress: 70 });
+  const done = { ...meeting, status: "已确认" };
+  assert.equal(withAnalysisProgress(done, current), done);
+  assert.equal(withAnalysisProgress(meeting, [task("new", "处理失败")]), meeting);
+});
+
+test("rejected quotes are visible even when all source reviews are complete", () => {
+  const partial = task("current", "已完成", { analysisRunStatus: "已完成", result: {
+    rejected_observation_count: 2, evidence_source_review_count: 1, evidence_source_resolved_count: 1,
+  } });
+  assert.match(processingTaskStatusLabel(partial), /2 条意向未通过校验/);
+  assert.doesNotMatch(analysisRunStatusLabel([partial]), /请查看引文来源复核/);
+});

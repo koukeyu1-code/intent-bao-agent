@@ -5,12 +5,15 @@ from contextlib import contextmanager
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy import select
 
 from app import models as m, services
 from app.model_adapters import ModelAdapterError
+from app.request_budget import estimate_tokens
 from app.schemas import MaterialAlignment
+from app.stage_adapters import OllamaLlmStageAdapter
 from test_media_completeness import (
     pipeline, FakeAsr, FakeIntent, _asr_settings, _install_asr, _transcript,
 )
@@ -214,6 +217,75 @@ def test_initial_batches_cover_every_candidate_with_bounded_request_sizes(pipeli
     assert len(_links(pipeline)) == len(expected)
     assert summary["batches"] == summary["completed_batches"] == len(calls)
     assert summary["retry_count"] == 0 and summary["has_warnings"] is False
+
+
+@pytest.mark.parametrize("segments,targets", [(16, 8), (14, 8), (2, 64), (1, 128)])
+def test_alignment_dense_output_recovers_every_pair_within_seven_calls(pipeline, segments, targets):
+    data = _data(pipeline, segments=segments, pages=targets - 1, frames=1)
+    calls = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        inputs = json.loads(body["messages"][-1]["content"].split("\n", 1)[1])
+        matches = _matches(inputs)
+        calls.append(len(matches))
+        limited = len(matches) > 32
+        content = json.dumps({"alignments": [link.model_dump() for link in matches[:32]]})
+        return httpx.Response(200, json={
+            "message": {"content": content}, "done_reason": "length" if limited else "stop",
+        })
+
+    adapter = OllamaLlmStageAdapter(base_url="http://127.0.0.1:1234", model_name="unit",
+                                    transport=httpx.MockTransport(handler))
+    adapter._chat._num_ctx = 32768
+    services._run_alignment_stage(pipeline.session, adapter, pipeline.run, pipeline.package, *data)
+    summary = json.loads(pipeline.task("资料对齐").result_json)
+    assert summary["batches"] == summary["completed_batches"] == 1
+    assert summary["retry_count"] == 6 and len(calls) == 7
+    assert calls[0] == segments * targets and not summary["has_warnings"]
+    assert {(row.segment_id, row.target_type, row.target_id) for row in _links(pipeline)} == {
+        (segment.id, kind, target.id)
+        for segment in data[0]
+        for kind, rows in (("pdf_page", data[1]), ("key_frame", data[2]))
+        for target in rows
+    }
+
+
+def test_alignment_small_context_keeps_each_page_fragment_and_coalesces_commits(pipeline, monkeypatch):
+    data = _data(pipeline, segments=1, pages=2)
+    for index, page in enumerate(data[1]):
+        page.text = f"第{index + 1}页规格" * 1800
+    pipeline.session.commit()
+    fragments = {page.page_no: [] for page in data[1]}
+    commits = []
+    commit = pipeline.session.commit
+
+    def counted_commit():
+        commits.append(True)
+        commit()
+
+    def handler(request):
+        body = json.loads(request.content)
+        assert estimate_tokens(json.dumps(body, ensure_ascii=False)) + 2048 + 128 <= int(8192 * 0.85)
+        inputs = json.loads(body["messages"][-1]["content"].split("\n", 1)[1])
+        for page in inputs["pages"]:
+            fragments[page["page_no"]].append((page["content_offset"], page["text"]))
+        content = json.dumps({"alignments": [link.model_dump() for link in _matches(inputs)]})
+        return httpx.Response(200, json={"message": {"content": content}, "done_reason": "stop"})
+
+    monkeypatch.setattr(pipeline.session, "commit", counted_commit)
+    adapter = OllamaLlmStageAdapter(base_url="http://127.0.0.1:1234", model_name="unit",
+                                    transport=httpx.MockTransport(handler))
+    adapter._chat._num_ctx = 8192
+    services._run_alignment_stage(pipeline.session, adapter, pipeline.run, pipeline.package, *data)
+    summary = json.loads(pipeline.task("资料对齐").result_json)
+    assert summary["batches"] == summary["completed_batches"] == len(commits) - 2
+    assert summary["retry_count"] == 0 and not summary["has_warnings"]
+    for page in data[1]:
+        parts = fragments[page.page_no]
+        assert len(parts) > 1 and "".join(text for _, text in parts) == page.text
+        assert all(page.text[offset:offset + len(text)] == text for offset, text in parts)
+    assert {row.target_id for row in _links(pipeline)} == {page.id for page in data[1]}
 
 
 def test_exhausted_retry_budget_marks_every_remaining_part(pipeline):

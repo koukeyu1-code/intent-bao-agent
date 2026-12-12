@@ -799,9 +799,12 @@ type ProcessingTaskApiResponse = Partial<ProcessingTask> & {
 
 export const loadPackageTasks = async (
   meetingId: string,
+  scope?: { runId: string } | { latest: true },
 ): Promise<{ items: ProcessingTask[]; total: number }> => {
+  const query = !scope ? "" : "runId" in scope
+    ? `?analysis_run_id=${encodeURIComponent(scope.runId)}` : "?latest_only=true";
   const response = await request<{ items: ProcessingTaskApiResponse[]; total: number }>(
-    `/meeting-packages/${meetingId}/tasks`, undefined, 10_000,
+    `/meeting-packages/${encodeURIComponent(meetingId)}/tasks${query}`, undefined, 10_000,
   );
   return {
     total: response.total,
@@ -901,8 +904,8 @@ export const loadSpeakerDetail = async (
 ): Promise<{ segments: SpeakerSegmentDetail[] }> =>
   request(`/speakers/${encodeURIComponent(speakerId)}`, { signal }, 10_000);
 
-export const loadSpeakerSegmentAudio = (speakerId: string, segmentId: string, signal: AbortSignal) =>
-  request<Blob>(`/speakers/${encodeURIComponent(speakerId)}/segments/${encodeURIComponent(segmentId)}/audio`,
+const loadAudio = (path: string, signal: AbortSignal) =>
+  request<Blob>(path,
     { signal, headers: { Accept: "audio/wav" } }, 60_000, async (response) => {
       const type = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
       if (type !== "audio/wav" && type !== "audio/x-wav") {
@@ -911,6 +914,36 @@ export const loadSpeakerSegmentAudio = (speakerId: string, segmentId: string, si
       const audio = await response.blob();
       if (!audio.size) throw new ApiClientError("该音频片段为空", response.status);
       return audio;
+    });
+
+export const loadSpeakerSegmentAudio = (speakerId: string, segmentId: string, signal: AbortSignal) =>
+  loadAudio(`/speakers/${encodeURIComponent(speakerId)}/segments/${encodeURIComponent(segmentId)}/audio`, signal);
+
+export type EvidencePreviewInfo = { id: string; kind: "unavailable"; reason: string } | {
+  id: string;
+  package_id: string;
+  locator: string;
+  excerpt: string;
+  kind: "audio" | "pdf";
+  material_type: string;
+  page_no: number | null;
+};
+
+export const loadEvidencePreview = (id: string, signal: AbortSignal) =>
+  request<EvidencePreviewInfo>(`/evidence/${encodeURIComponent(id)}/preview`, { signal });
+
+export const loadEvidenceAudio = (id: string, signal: AbortSignal) =>
+  loadAudio(`/evidence/${encodeURIComponent(id)}/audio`, signal);
+
+export const loadEvidencePage = (id: string, signal: AbortSignal) =>
+  request<Blob>(`/evidence/${encodeURIComponent(id)}/page`,
+    { signal, headers: { Accept: "image/png" } }, 30_000, async (response) => {
+      if (response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== "image/png") {
+        throw new ApiClientError("服务未返回 PDF 页面预览", response.status);
+      }
+      const image = await response.blob();
+      if (!image.size) throw new ApiClientError("PDF 页面预览为空", response.status);
+      return image;
     });
 
 export interface GoldenIntentRecord {

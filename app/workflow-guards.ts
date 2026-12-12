@@ -86,16 +86,15 @@ export function intentConfirmationRisks(
   ];
 }
 
-export function assertIntentConfirmationEvidence(
+export function intentConfirmationIssue(
   intent: IntentObservation,
   evidence: Evidence | undefined,
 ) {
-  assertIntentReadyForSave(intent);
   if (!intent.identityConfirmed) {
-    throw new Error("请先确认说话人身份与客户职能，再确认意向");
+    return { label: "待核身份", reason: "请先确认说话人身份与客户职能，再确认意向" };
   }
   if (intent.attitude === null) {
-    throw new Error("当前态度未知，请先核对证据并修改态度，或标记为无法判断");
+    return { label: "态度未知", reason: "当前态度未知，请先核对证据并修改态度，或标记为无法判断" };
   }
   if (
     !intent.evidenceId ||
@@ -103,8 +102,36 @@ export function assertIntentConfirmationEvidence(
     !evidence.quote?.trim() ||
     (intent.meetingId && evidence.meetingId !== intent.meetingId)
   ) {
-    throw new Error("缺少本会议的可追溯证据原文，请补齐证据后再确认");
+    return { label: "缺少原文", reason: "缺少本会议的可追溯证据原文，请补齐证据后再确认" };
   }
+  if (intent.meetingAdoptionStage && intent.meetingAdoptionStage !== intent.adoptionStage) {
+    return {
+      label: "阶段冲突",
+      reason: `本场同一范围已确认“${intent.meetingAdoptionStage}”，请先核对并修改采用阶段`,
+    };
+  }
+}
+
+export function assertConsistentMeetingStages(intents: IntentObservation[]) {
+  const stages = new Map<string, AdoptionStage>();
+  for (const item of intents) {
+    if (!item.meetingId || !item.adoptionScopeKey) continue;
+    const key = JSON.stringify([item.meetingId, item.adoptionScopeKey]);
+    const previous = stages.get(key);
+    if (previous && previous !== item.adoptionStage) {
+      throw new Error(`${item.customer} · ${item.technology} · ${item.platform} 在本场有不同采用阶段，请先核对并统一阶段`);
+    }
+    stages.set(key, item.adoptionStage);
+  }
+}
+
+export function assertIntentConfirmationEvidence(
+  intent: IntentObservation,
+  evidence: Evidence | undefined,
+) {
+  assertIntentReadyForSave(intent);
+  const issue = intentConfirmationIssue(intent, evidence);
+  if (issue) throw new Error(issue.reason);
 }
 
 export function prepareIntentConfirmation(

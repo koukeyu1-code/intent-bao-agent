@@ -1,10 +1,19 @@
 from __future__ import annotations
 
-from sqlalchemy import and_, exists, or_, select
+import json
+from collections.abc import Iterable
+
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from . import models as m
 from .domain import SUPERSEDED_DRAFT_STATUS
+
+
+def id_values(ids: Iterable[str]):
+    """Use one SQLite bind parameter even when a view references thousands of ids."""
+    values = func.json_each(json.dumps(list(ids))).table_valued("value")
+    return select(values.c.value)
 
 
 def visible_observation_clause():

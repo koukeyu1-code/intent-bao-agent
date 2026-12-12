@@ -13,6 +13,7 @@ from app import models as m, services
 from app.auth import require_user
 from app.main import _analysis_summary, create_app
 from app.model_adapters import ModelContext, OllamaIntentModelAdapter
+from app.query_visibility import get_visible_observation
 from test_media_completeness import FakeIntent, pipeline
 
 
@@ -207,3 +208,85 @@ def test_manual_source_rejects_stale_or_unowned_evidence(pipeline, changed):
     assert error.value.status_code == 409
     assert pipeline.session.scalars(select(m.RawIntentObservation)).all() == []
     assert pipeline.package.status == prior_status
+
+
+def test_unverifiable_rerun_cannot_replace_the_last_reviewable_draft(pipeline):
+    add_minutes(pipeline, "评审.txt", "研发周工：" + QUOTE)
+    tech, _ = add_dictionary(pipeline)
+
+    class Result(FakeIntent):
+        def analyze(self, context, output_budget=None):
+            return {"observations": [{"technology_id": tech.id, "source_ref": "S1",
+                                      "quote": self.quote, "attitude_level": 4}]}
+
+    adapter = Result()
+    adapter.quote = QUOTE
+    assert pipeline.execute(adapter).status == "已完成"
+    session = pipeline.session
+    first = session.scalars(select(m.RawIntentObservation)).one()
+    adapter.quote = "@Q1"
+    pipeline.run = services.create_analysis_run(
+        session, pipeline.package, adapter_name=adapter.name, force=True, adapter=adapter,
+    )
+    with pytest.raises(services.DomainError, match="未替换已有草稿"):
+        pipeline.execute(adapter)
+    session.expire_all()
+    assert pipeline.run.status == "处理失败"
+    assert pipeline.task("意向抽取").status == "处理失败"
+    assert first.status == "待确认"
+    assert session.get(m.EvidenceFragment, first.evidence_id).excerpt == QUOTE
+    assert session.scalars(select(m.RawIntentObservation)).one().id == first.id
+    assert get_visible_observation(session, first.id) is not None
+
+
+def test_mixed_rejections_warn_separately_from_verifiable_drafts(pipeline):
+    add_minutes(pipeline, "评审.txt", "研发周工：" + QUOTE)
+    tech, _ = add_dictionary(pipeline)
+
+    class Mixed(FakeIntent):
+        def analyze(self, context, output_budget=None):
+            return {"observations": [
+                {"technology_id": tech.id, "quote": quote, "source_ref": "S1", "attitude_level": 4}
+                for quote in (QUOTE, "一条原件里找不到的引文")
+            ]}
+
+    run = pipeline.execute(Mixed())
+    assert run.status == "已完成"
+    task = json.loads(pipeline.task("意向抽取").result_json)
+    assert task["rejected_observation_count"] == 1
+    assert task["evidence_source_review_count"] == 0
+    assert pipeline.session.scalars(select(m.EvidenceFragment.excerpt)).all() == [QUOTE]
+
+
+def test_one_sentence_keeps_two_platforms_and_never_links_another_technology(pipeline):
+    from app.seed import _seed_platform_taxonomy
+
+    quote = "同意27QHD 180Hz和27QHD 240Hz分别送样。"
+    add_minutes(pipeline, "评审.txt", "工程：" + quote + "\n产品：" + QUOTE)
+    tech, functions = add_dictionary(pipeline)
+    other = m.Technology(code="other", name="Other")
+    session = pipeline.session
+    session.add(other)
+    session.flush()
+    _seed_platform_taxonomy(session, tech.id)
+    session.commit()
+    platforms = session.scalars(select(m.GenericPlatform.id).where(
+        m.GenericPlatform.name.in_(["27QHD 180Hz", "27QHD 240Hz"]))).all()
+    assert len(platforms) == 2
+
+    class Several(FakeIntent):
+        def analyze(self, context, output_budget=None):
+            return {"observations": [
+                {"technology_id": technology_id, "generic_platform_id": platform_id, "function_id": functions[0].id,
+                 "quote": text, "source_ref": "S1", "attitude_level": 4}
+                for technology_id, platform_id, text in (
+                    (tech.id, platforms[0], quote), (tech.id, platforms[1], quote),
+                    (tech.id, platforms[0], quote), (other.id, platforms[0], QUOTE),
+                )
+            ]}
+
+    assert pipeline.execute(Several()).status == "已完成"
+    rows = session.scalars(select(m.RawIntentObservation)).all()
+    assert len(rows) == 3
+    assert {row.generic_platform_id for row in rows if row.technology_id == tech.id} == set(platforms)
+    assert [row.generic_platform_id for row in rows if row.technology_id == other.id] == [None]

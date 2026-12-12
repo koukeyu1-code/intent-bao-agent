@@ -115,6 +115,60 @@ def test_stage_request_time_limit_restores_after_success_and_nested_failure():
     assert adapter._chat._total_timeout_seconds == 7
 
 
+@pytest.mark.parametrize("stage_type", [OllamaLlmStageAdapter, OpenAICompatibleLlmStageAdapter])
+def test_alignment_short_references_round_trip_original_ids_by_kind(stage_type):
+    source, page, frame = "a" * 32, "b" * 32, "c" * 32
+    recording, speaker = "d" * 32, "Speaker " + "e" * 20
+    original = {
+        "segments": [
+            {"id": source, "text": "样机", "speaker": speaker, "material_file_id": recording},
+            {"id": source, "text": "验证", "content_offset": 2, "speaker": speaker,
+             "material_file_id": recording},
+            {"id": "S1", "text": "已确认", "speaker": "客户产品团队的项目负责人"},
+        ],
+        "pages": [{"id": page, "page_no": 17, "text": "验证计划"},
+                  {"id": "P1", "page_no": 18, "text": "验证计划"}],
+        "frames": [{"id": frame, "time_ms": 19500, "text": "验证计划"}],
+    }
+    before = json.dumps(original)
+
+    def handler(request):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        assert all(value not in prompt for value in (source, page, frame, recording, speaker))
+        payload = json.loads(prompt.split("\n", 1)[1])
+        first, part, short = payload["segments"]
+        assert first["id"] == part["id"] != short["id"] == "S1"
+        assert first["speaker"] == part["speaker"] and part["content_offset"] == 2
+        assert first["material_file_id"] == part["material_file_id"]
+        assert short["speaker"] == original["segments"][2]["speaker"]
+        pdf, other = payload["pages"]
+        image, = payload["frames"]
+        assert pdf["id"] != other["id"] == "P1" and pdf["page_no"] == 17
+        assert image["time_ms"] == 19500
+        values = [
+            (first["id"], "pdf_page", pdf["id"]),
+            (short["id"], "key_frame", image["id"]),
+            (first["id"], "pdf_page", image["id"]),
+            ("unknown", "pdf_page", pdf["id"]),
+        ]
+        content = json.dumps({"alignments": [
+            {"segment_id": segment, "target_type": kind, "target_id": target,
+             "confidence": 0.86, "reason": "验证计划一致"}
+            for segment, kind, target in values
+        ]})
+        provider = OllamaIntentModelAdapter if stage_type is OllamaLlmStageAdapter else OpenAICompatibleModelAdapter
+        return httpx.Response(200, json=provider_response(provider, content))
+
+    adapter = stage_type(base_url="http://127.0.0.1:1234", model_name="unit", transport=httpx.MockTransport(handler))
+    assert adapter.alignment_request_fits(**original)
+    result = adapter.align_materials(**original)
+    assert json.dumps(original) == before
+    assert [(r.segment_id, r.target_type, r.target_id, r.confidence, r.reason) for r in result] == [
+        (source, "pdf_page", page, 0.86, "验证计划一致"),
+        ("S1", "key_frame", frame, 0.86, "验证计划一致"),
+    ]
+
+
 def test_stage_remaining_retry_time_cancels_actual_pending_request():
     cancelled = False
 
@@ -151,3 +205,27 @@ def test_intent_extraction_preserves_output_limit_category_without_identical_ret
         adapter.analyze(ModelContext("pkg", "customer", [{"id": "m", "content": "测试"}], {}))
     assert raised.value.category == "output_limit"
     assert len(calls) == 1
+
+
+def test_identity_local_labels_restore_only_requested_speakers_without_platform_payload():
+    original = "Speaker " + "0" * 20
+
+    def handler(request):
+        body = json.loads(request.content)
+        inputs = json.loads(body["messages"][1]["content"].split("\n", 1)[1])
+        assert inputs["master_data"] == {"functions": [{"id": "f1"}]}
+        assert [item["speaker_label"] for item in inputs["segments"]] == ["V2", "V1"]
+        result = {"speakers": [
+            {"speaker_label": label, "confidence": 0.9, "granularity": "职能", "function_id": "f1"}
+            for label in ["V2", "V1", "unknown"]
+        ]}
+        return httpx.Response(200, json=provider_response(OllamaIntentModelAdapter, json.dumps(result)))
+
+    stage = OllamaLlmStageAdapter(base_url="http://127.0.0.1:11434", model_name="unit",
+                                  transport=httpx.MockTransport(handler))
+    people = stage.recommend_identities(
+        segments=[{"id": "one", "speaker_label": original, "text": "发言一"},
+                  {"id": "two", "speaker_label": "V1", "text": "发言二"}],
+        attendees=[], master_data={"functions": [{"id": "f1"}], "platforms": [{"id": "ignored"}]},
+    )
+    assert [item.speaker_label for item in people] == [original, "V1"]

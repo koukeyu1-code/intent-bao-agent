@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from bisect import bisect_right
+from collections import Counter, defaultdict, namedtuple
+from collections.abc import Iterable, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy import Select, func, select
+from sqlalchemy.orm import Session, aliased, object_session
 
 from . import models as m
 from .domain import ATTITUDE_LABELS, adoption_status_key, formal_status_key
 from .query_visibility import (
-    get_visible_observation,
+    id_values,
     visible_observation_clause,
     visible_speaker_clause,
 )
-from .taxonomy_service import intent_path
+from .taxonomy_service import intent_path, intent_paths
 from .services import ai_original_snapshot
 from .speaker_audio_playback import safe_speaker_audio_path
 from .speaker_audio_source import speaker_audio_sources
@@ -51,24 +53,31 @@ def entity_ref(item: Any | None) -> dict[str, Any] | None:
     return result
 
 
+def _platform_drafts(session: Session, observation_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+    draft = m.ObservationPlatformDraft
+    level2 = aliased(m.PlatformMenuValue)
+    level3 = aliased(m.PlatformMenuValue)
+    rows = session.execute(
+        select(draft, m.Technology, level2, level3)
+        .outerjoin(m.Technology, m.Technology.id == draft.technology_id)
+        .join(level2, level2.id == draft.level2_value_id)
+        .join(level3, level3.id == draft.level3_value_id)
+        .where(draft.status == "pending", draft.observation_id.in_(id_values(observation_ids)))
+    )
+    return {
+        item.observation_id: _draft_payload(item, tech, second, third)
+        for item, tech, second, third in rows
+    }
+
+
 def public_platform_draft(
     session: Session, observation_id: str
 ) -> dict[str, Any] | None:
     """Expose a pending reviewed path without publishing it as live taxonomy."""
+    return _platform_drafts(session, [observation_id]).get(observation_id)
 
-    draft = session.scalar(
-        select(m.ObservationPlatformDraft).where(
-            m.ObservationPlatformDraft.observation_id == observation_id,
-            m.ObservationPlatformDraft.status == "pending",
-        )
-    )
-    if draft is None:
-        return None
-    technology = session.get(m.Technology, draft.technology_id)
-    level2 = session.get(m.PlatformMenuValue, draft.level2_value_id)
-    level3 = session.get(m.PlatformMenuValue, draft.level3_value_id)
-    if level2 is None or level3 is None:
-        return None
+
+def _draft_payload(draft, technology, level2, level3) -> dict[str, Any]:
     return {
         "id": draft.id,
         "status": draft.status,
@@ -88,112 +97,112 @@ def _ai_original(observation: m.RawIntentObservation) -> dict[str, Any]:
     return ai_original_snapshot(observation)
 
 
+def _adoption_key(item: m.RawIntentObservation | m.FormalIntentStatus) -> str:
+    return adoption_status_key(
+        item.customer_id, item.technology_id, item.generic_platform_id, item.customer_project_id
+    )
+
+
+def _formal_key(item: m.RawIntentObservation) -> str:
+    return formal_status_key(
+        item.customer_id, item.technology_id, item.generic_platform_id,
+        item.customer_project_id, item.function_id,
+    )
+
+
+def _attitude_direction(level: int | None) -> int:
+    if level is None or level == 3:
+        return 0
+    return 1 if level >= 4 else -1
+
+
+def _conflict_reasons(
+    observation: m.RawIntentObservation, opposite_count: int,
+    current_formal: m.FormalIntentStatus | None, current_stage: str | None,
+) -> list[str]:
+    reasons = []
+    if opposite_count:
+        reasons.append(f"同场同职能存在{opposite_count}条相反态度证据")
+    if current_formal and current_formal.attitude_level != observation.suggested_attitude:
+        reasons.append(
+            "AI／人工整理态度与当前正式状态不同："
+            f"{ATTITUDE_LABELS[current_formal.attitude_level]} → "
+            f"{ATTITUDE_LABELS[observation.suggested_attitude]}"
+        )
+    if observation.suggested_adoption_stage and current_stage is not None and current_stage != observation.suggested_adoption_stage:
+        reasons.append(
+            "建议采用阶段与当前正式阶段不同："
+            f"{current_stage} → {observation.suggested_adoption_stage}"
+        )
+    return reasons
+
+
 def observation_conflicts(
     session: Session, observation: m.RawIntentObservation
 ) -> list[str]:
-    """Return explainable blockers used by the review presenter.
-
-    A change from a historical formal state is intentionally surfaced as a
-    conflict candidate rather than silently treating ``conflict`` as false.
-    The product-planning reviewer can still confirm it as a new version.
-    """
-
-    reasons: list[str] = []
+    """Return the same review blockers as the aggregate view for a single observation."""
+    opposite_count = 0
+    current_formal = None
+    current_stage = None
     if observation.function_id:
-        siblings = session.scalars(
-            select(m.RawIntentObservation).where(
-                m.RawIntentObservation.id != observation.id,
-                m.RawIntentObservation.package_id == observation.package_id,
-                m.RawIntentObservation.customer_id == observation.customer_id,
-                m.RawIntentObservation.technology_id
-                == observation.technology_id,
-                m.RawIntentObservation.generic_platform_id
-                == observation.generic_platform_id,
-                m.RawIntentObservation.customer_project_id
-                == observation.customer_project_id,
-                m.RawIntentObservation.function_id == observation.function_id,
-                visible_observation_clause(),
+        raw = m.RawIntentObservation
+        direction = _attitude_direction(observation.suggested_attitude)
+        if direction:
+            opposite_count = session.scalar(
+                select(func.count()).select_from(raw).where(
+                    raw.id != observation.id,
+                    raw.package_id == observation.package_id,
+                    raw.customer_id == observation.customer_id,
+                    raw.technology_id == observation.technology_id,
+                    raw.generic_platform_id == observation.generic_platform_id,
+                    raw.customer_project_id == observation.customer_project_id,
+                    raw.function_id == observation.function_id,
+                    raw.suggested_attitude <= 2 if direction > 0 else raw.suggested_attitude >= 4,
+                    visible_observation_clause(),
+                )
             )
-        ).all()
-        if observation.suggested_attitude is not None:
-            opposite = [
-                item
-                for item in siblings
-                if item.suggested_attitude is not None
-                and (
-                    (
-                        observation.suggested_attitude >= 4
-                        and item.suggested_attitude <= 2
-                    )
-                    or (
-                        observation.suggested_attitude <= 2
-                        and item.suggested_attitude >= 4
-                    )
-                )
-            ]
-            if opposite:
-                reasons.append(
-                    f"同场同职能存在{len(opposite)}条相反态度证据"
-                )
-
-        status_key = formal_status_key(
-            observation.customer_id,
-            observation.technology_id,
-            observation.generic_platform_id,
-            observation.customer_project_id,
-            observation.function_id,
-        )
         current_formal = session.scalar(
             select(m.FormalIntentStatus)
-            .where(
-                m.FormalIntentStatus.status_key == status_key,
-                m.FormalIntentStatus.is_current.is_(True),
-            )
-            .order_by(
-                m.FormalIntentStatus.effective_at.desc(),
-                m.FormalIntentStatus.version_no.desc(),
-            )
+            .where(m.FormalIntentStatus.status_key == _formal_key(observation),
+                   m.FormalIntentStatus.is_current.is_(True))
+            .order_by(m.FormalIntentStatus.effective_at.desc(), m.FormalIntentStatus.version_no.desc())
+            .limit(1)
         )
-        if (
-            current_formal
-            and current_formal.attitude_level
-            != observation.suggested_attitude
-        ):
-            reasons.append(
-                "AI／人工整理态度与当前正式状态不同："
-                f"{ATTITUDE_LABELS[current_formal.attitude_level]} → "
-                f"{ATTITUDE_LABELS[observation.suggested_attitude]}"
-            )
-
     if observation.suggested_adoption_stage:
-        adoption_key = adoption_status_key(
-            observation.customer_id,
-            observation.technology_id,
-            observation.generic_platform_id,
-            observation.customer_project_id,
+        current_stage = session.scalar(
+            select(m.AdoptionStageState.stage)
+            .where(m.AdoptionStageState.status_key == _adoption_key(observation),
+                   m.AdoptionStageState.is_current.is_(True))
+            .order_by(m.AdoptionStageState.effective_at.desc(), m.AdoptionStageState.version_no.desc())
+            .limit(1)
         )
-        current_adoption = session.scalar(
-            select(m.AdoptionStageState)
-            .where(
-                m.AdoptionStageState.status_key == adoption_key,
-                m.AdoptionStageState.is_current.is_(True),
-            )
-            .order_by(
-                m.AdoptionStageState.effective_at.desc(),
-                m.AdoptionStageState.version_no.desc(),
-            )
+    return _conflict_reasons(observation, opposite_count, current_formal, current_stage)
+
+
+def _all_conflicts(
+    observations: Sequence[m.RawIntentObservation],
+    formal_items: Sequence[m.FormalIntentStatus],
+    current_stages: dict[str, str],
+) -> dict[str, list[str]]:
+    # Count once per meeting and exact business scope, including nullable dimensions.
+    def group(item):
+        return (item.package_id, item.customer_id, item.technology_id, item.generic_platform_id,
+                item.customer_project_id, item.function_id)
+
+    counts = Counter(
+        (group(item), _attitude_direction(item.suggested_attitude))
+        for item in observations if item.function_id
+    )
+    current = {item.status_key: item for item in formal_items if item.is_current}
+    result = {}
+    for item in observations:
+        direction = _attitude_direction(item.suggested_attitude)
+        opposite = counts[group(item), -direction] if item.function_id and direction else 0
+        result[item.id] = _conflict_reasons(
+            item, opposite, current.get(_formal_key(item)) if item.function_id else None,
+            current_stages.get(_adoption_key(item)),
         )
-        if (
-            current_adoption
-            and current_adoption.stage
-            != observation.suggested_adoption_stage
-        ):
-            reasons.append(
-                "建议采用阶段与当前正式阶段不同："
-                f"{current_adoption.stage} → "
-                f"{observation.suggested_adoption_stage}"
-            )
-    return reasons
+    return result
 
 
 def master_maps(session: Session) -> dict[str, dict[str, Any]]:
@@ -328,9 +337,10 @@ def public_material(item: m.MaterialFile) -> dict[str, Any]:
     }
 
 
-def public_task(item: m.ProcessingTask) -> dict[str, Any]:
-    session = object_session(item)
-    run = session.get(m.AnalysisRun, item.analysis_run_id) if session else None
+def public_task(item: m.ProcessingTask, run: m.AnalysisRun | None = None) -> dict[str, Any]:
+    if run is None:
+        session = object_session(item)
+        run = session.get(m.AnalysisRun, item.analysis_run_id) if session else None
     return {
         "id": item.id,
         "package_id": item.package_id,
@@ -356,33 +366,52 @@ def public_task(item: m.ProcessingTask) -> dict[str, Any]:
     }
 
 
-def public_package(
-    session: Session, item: m.MeetingPackage, *, include_detail: bool = False
-) -> dict[str, Any]:
-    customer = session.get(m.Customer, item.customer_id)
-    material_count = session.scalar(
-        select(func.count())
-        .select_from(m.MaterialFile)
-        .where(
-            m.MaterialFile.package_id == item.id,
-            m.MaterialFile.is_deleted.is_(False),
+def _latest_run_id(*, break_ties: bool = False):
+    run = m.AnalysisRun
+    query = select(run.id).where(run.package_id == m.MeetingPackage.id).order_by(run.created_at.desc())
+    if break_ties:
+        query = query.order_by(run.id.desc())
+    return query.correlate(m.MeetingPackage).limit(1).scalar_subquery()
+
+
+def public_packages(session: Session, items: Sequence[m.MeetingPackage]) -> list[dict[str, Any]]:
+    if not items:
+        return []
+    package_ids = id_values(item.id for item in items)
+    files = m.MaterialFile
+    observations = m.RawIntentObservation
+    material_counts = dict(session.execute(
+        select(files.package_id, func.count())
+        .where(files.package_id.in_(package_ids), files.is_deleted.is_(False))
+        .group_by(files.package_id)
+    ).all())
+    pending_counts = dict(session.execute(
+        select(observations.package_id, func.count())
+        .where(observations.package_id.in_(package_ids),
+               observations.status.in_(["AI草稿", "待确认", "退回补充"]),
+               visible_observation_clause())
+        .group_by(observations.package_id)
+    ).all())
+    run = m.AnalysisRun
+    latest_runs = {
+        row.package_id: row for row in session.execute(
+            select(run.package_id, run.id, run.status, run.adapter, run.model_name, run.started_at, run.finished_at)
+            .select_from(m.MeetingPackage).join(run, run.id == _latest_run_id())
+            .where(m.MeetingPackage.id.in_(package_ids))
         )
-    )
-    pending_observations = session.scalar(
-        select(func.count())
-        .select_from(m.RawIntentObservation)
-        .where(
-            m.RawIntentObservation.package_id == item.id,
-            m.RawIntentObservation.status.in_(["AI草稿", "待确认", "退回补充"]),
-            visible_observation_clause(),
-        )
-    )
-    latest_run = session.scalar(
-        select(m.AnalysisRun)
-        .where(m.AnalysisRun.package_id == item.id)
-        .order_by(m.AnalysisRun.created_at.desc())
-    )
-    result: dict[str, Any] = {
+    }
+    customers = {row.id: row for row in session.scalars(
+        select(m.Customer).where(m.Customer.id.in_(id_values({item.customer_id for item in items})))
+    )}
+    return [
+        _package_summary(item, customers.get(item.customer_id), material_counts.get(item.id, 0),
+                         pending_counts.get(item.id, 0), latest_runs.get(item.id))
+        for item in items
+    ]
+
+
+def _package_summary(item, customer, material_count, pending_observations, latest_run) -> dict[str, Any]:
+    return {
         "id": item.id,
         "project_id": item.project_id,
         "customer": entity_ref(customer),
@@ -414,6 +443,12 @@ def public_package(
         "updated_at": iso(item.updated_at),
         "version": item.version,
     }
+
+
+def public_package(
+    session: Session, item: m.MeetingPackage, *, include_detail: bool = False
+) -> dict[str, Any]:
+    result = public_packages(session, [item])[0]
     if include_detail:
         attendees = session.scalars(
             select(m.MeetingAttendee)
@@ -527,6 +562,12 @@ def public_evidence(
         if evidence.material_file_id
         else None
     )
+    return _evidence_payload(evidence, package, material)
+
+
+def _evidence_payload(
+    evidence: m.EvidenceFragment, package: m.MeetingPackage | None, material: m.MaterialFile | None
+) -> dict[str, Any]:
     return {
         "id": evidence.id,
         "package_id": evidence.package_id,
@@ -631,48 +672,76 @@ def public_observation(
     }
 
 
-def public_formal_status(
-    session: Session, item: m.FormalIntentStatus
-) -> dict[str, Any]:
+class _AdoptionStages:
+    """Resolve decisions as of each meeting date, including same-day revisions."""
+
+    def __init__(self, session: Session, keys: set[str] | None = None):
+        stage = m.AdoptionStageState
+        query = select(stage.status_key, stage.effective_at, stage.stage, stage.is_current, stage.source_observation_ids)
+        if keys is not None:
+            query = query.where(stage.status_key.in_(id_values(keys)))
+        self.current: dict[str, str] = {}
+        self.current_dates: dict[str, date] = {}
+        self.current_sources: dict[str, list[str]] = {}
+        self._history: dict[str, list[tuple[date, str]]] = defaultdict(list)
+        for key, day, value, current, sources in session.execute(query.order_by(stage.effective_at, stage.version_no)):
+            self._history[key].append((day, value))
+            if current:
+                self.current[key] = value
+                self.current_dates[key] = day
+                self.current_sources[key] = sources or []
+
+    def at(self, item: m.FormalIntentStatus) -> str | None:
+        history = self._history.get(_adoption_key(item), [])
+        end = bisect_right(history, item.effective_at, key=lambda entry: entry[0])
+        return history[end - 1][1] if end else None
+
+
+def public_formal_statuses(
+    session: Session, items: Sequence[m.FormalIntentStatus]
+) -> list[dict[str, Any]]:
+    if not items:
+        return []
     maps = master_maps(session)
-    adoption_key = "|".join(
-        [
-            item.customer_id,
-            item.technology_id,
-            item.generic_platform_id or "-",
-            item.customer_project_id or "-",
-        ]
-    )
-    adoption = session.scalar(
-        select(m.AdoptionStageState)
-        .where(
-            m.AdoptionStageState.status_key == adoption_key,
-            m.AdoptionStageState.effective_at <= item.effective_at,
+    stages = _AdoptionStages(session, {_adoption_key(item) for item in items})
+    paths = intent_paths(session, target_type="formal_intent_status", targets=items)
+    source_ids = {source for item in items for source in item.source_observation_ids or []}
+    sources = {obs.id: obs for obs in session.scalars(
+        select(m.RawIntentObservation).where(
+            m.RawIntentObservation.id.in_(id_values(source_ids)), visible_observation_clause()
         )
-        .order_by(
-            m.AdoptionStageState.effective_at.desc(),
-            m.AdoptionStageState.version_no.desc(),
-        )
-    )
-    evidence_items: list[dict[str, Any]] = []
-    source_observations: list[m.RawIntentObservation] = []
-    source_scopes: set[str] = set()
-    for observation_id in item.source_observation_ids or []:
-        observation = get_visible_observation(session, observation_id)
-        if observation:
-            source_observations.append(observation)
-            package = session.get(m.MeetingPackage, observation.package_id)
-            if package:
-                source_scopes.add(package.data_scope)
-        if observation and observation.evidence_id:
-            evidence = session.get(m.EvidenceFragment, observation.evidence_id)
-            if evidence:
-                evidence_items.append(public_evidence(session, evidence))
-    platform_path = intent_path(
-        session,
-        target_type="formal_intent_status",
-        target_id=item.id,
-    )
+    )}
+    fragments = {row.id: row for row in session.scalars(select(m.EvidenceFragment).where(
+        m.EvidenceFragment.id.in_(id_values({obs.evidence_id for obs in sources.values() if obs.evidence_id}))
+    ))}
+    package_ids = {obs.package_id for obs in sources.values()} | {row.package_id for row in fragments.values()}
+    packages = {row.id: row for row in session.scalars(
+        select(m.MeetingPackage).where(m.MeetingPackage.id.in_(id_values(package_ids)))
+    )}
+    material_ids = {row.material_file_id for row in fragments.values() if row.material_file_id}
+    materials = {row.id: row for row in session.scalars(
+        select(m.MaterialFile).where(m.MaterialFile.id.in_(id_values(material_ids)))
+    )}
+    evidence = {
+        row.id: _evidence_payload(row, packages.get(row.package_id), materials.get(row.material_file_id))
+        for row in fragments.values()
+    }
+    result = []
+    for item in items:
+        # The order of the saved source ids is part of the formal evidence chain.
+        observations = [sources[key] for key in item.source_observation_ids or [] if key in sources]
+        scopes = {packages[obs.package_id].data_scope for obs in observations if obs.package_id in packages}
+        evidence_items = [evidence[obs.evidence_id] for obs in observations if obs.evidence_id in evidence]
+        result.append(_formal_payload(item, maps, stages.at(item), paths.get(item.id),
+                                      observations, scopes, evidence_items))
+    return result
+
+
+def public_formal_status(session: Session, item: m.FormalIntentStatus) -> dict[str, Any]:
+    return public_formal_statuses(session, [item])[0]
+
+
+def _formal_payload(item, maps, adoption_stage, platform_path, source_observations, source_scopes, evidence_items):
     return {
         "id": item.id,
         "status_key": item.status_key,
@@ -692,7 +761,7 @@ def public_formal_status(
             "level": item.attitude_level,
             "label": ATTITUDE_LABELS[item.attitude_level],
         },
-        "adoption_stage": adoption.stage if adoption else None,
+        "adoption_stage": adoption_stage,
         "is_supporter": item.is_supporter,
         "is_resistance": item.is_resistance,
         "conditions": item.conditions or [],
@@ -742,7 +811,7 @@ def dashboard_matrix(
             m.FormalIntentStatus.function_id,
         )
     ).all()
-    items = [public_formal_status(session, item) for item in formal_items]
+    items = public_formal_statuses(session, formal_items)
     master = public_master_data(session)
     return {
         "items": items,
@@ -852,10 +921,15 @@ def dashboard_summary(session: Session) -> dict[str, Any]:
         "adoption_stage_counts": [
             {"stage": stage, "count": count} for stage, count in adoptions
         ],
-        "recent_packages": [
-            public_package(session, item) for item in latest_packages
-        ],
+        "recent_packages": public_packages(session, latest_packages),
     }
+
+
+def _summary_rows(session: Session, query: Select) -> list[Any]:
+    """Project the read-only bootstrap lists without hydrating audit snapshots or tracking ORM changes."""
+    rows = session.execute(query)
+    summary = namedtuple("Summary", rows.keys())
+    return [summary._make(row) for row in rows]
 
 
 def frontend_compat_dataset(session: Session) -> dict[str, Any]:
@@ -869,35 +943,40 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
     packages = session.scalars(
         select(m.MeetingPackage).order_by(m.MeetingPackage.meeting_date.desc())
     ).all()
+    package_by_id = {item.id: item for item in packages}
+    raw = m.RawIntentObservation
+    observation_items = _summary_rows(session, select(
+        raw.id, raw.package_id, raw.customer_id, raw.technology_id, raw.generic_platform_id,
+        raw.customer_project_id, raw.function_id, raw.evidence_id, raw.speaker_id, raw.suggested_attitude,
+        raw.suggested_adoption_stage, raw.confidence, raw.decision_influence, raw.support_reason,
+        raw.highlight_spec, raw.bottlenecks, raw.resistance_reason, raw.uncertainty_reason,
+        raw.status, raw.updated_at, raw.version,
+    ).where(visible_observation_clause()).order_by(raw.updated_at.desc()))
+    observations_by_id = {item.id: item for item in observation_items}
+    observations_by_package = defaultdict(list)
+    for item in observation_items:
+        observations_by_package[item.package_id].append(item)
+
+    files_by_package = defaultdict(list)
+    file = m.MaterialFile
+    for row in session.execute(
+        select(file.package_id, file.id, file.safe_name, file.material_type, file.size_bytes, file.parse_status)
+        .where(file.is_deleted.is_(False))
+    ):
+        files_by_package[row.package_id].append(row)
+    tasks_by_package = defaultdict(list)
+    task = m.ProcessingTask
+    for row in session.execute(
+        select(m.MeetingPackage.id, task.stage, task.stage_order, task.status, task.progress)
+        .select_from(m.MeetingPackage).join(task, task.analysis_run_id == _latest_run_id(break_ties=True))
+    ):
+        tasks_by_package[row.id].append(row)
+
     meetings: list[dict[str, Any]] = []
     for package in packages:
-        files = session.scalars(
-            select(m.MaterialFile).where(
-                m.MaterialFile.package_id == package.id,
-                m.MaterialFile.is_deleted.is_(False),
-            )
-        ).all()
-        observations = session.scalars(
-            select(m.RawIntentObservation).where(
-                m.RawIntentObservation.package_id == package.id,
-                visible_observation_clause(),
-            )
-        ).all()
-        latest_run = session.scalar(
-            select(m.AnalysisRun)
-            .where(m.AnalysisRun.package_id == package.id)
-            .order_by(m.AnalysisRun.created_at.desc(), m.AnalysisRun.id.desc())
-            .limit(1)
-        )
-        tasks = (
-            session.scalars(
-                select(m.ProcessingTask).where(
-                    m.ProcessingTask.analysis_run_id == latest_run.id
-                )
-            ).all()
-            if latest_run
-            else []
-        )
+        files = files_by_package[package.id]
+        observations = observations_by_package[package.id]
+        tasks = tasks_by_package[package.id]
         technologies = sorted(
             {
                 maps["technologies"][item.technology_id].name
@@ -991,18 +1070,23 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             }
         )
 
-    speaker_items = session.scalars(
-        select(m.SpeakerCluster)
+    # A full recording can contain thousands of turns; the list needs only
+    # the first turn per speaker. Fetch the rest when opening the speaker.
+    first_segment_id = (
+        select(m.SpeakerSegment.id)
+        .where(m.SpeakerSegment.speaker_id == m.SpeakerCluster.id)
+        .order_by(m.SpeakerSegment.start_ms)
+        .correlate(m.SpeakerCluster).limit(1).scalar_subquery()
+    )
+    speaker_items = session.execute(
+        select(m.SpeakerCluster, m.SpeakerSegment)
+        .outerjoin(m.SpeakerSegment, m.SpeakerSegment.id == first_segment_id)
         .where(visible_speaker_clause())
         .order_by(m.SpeakerCluster.package_id, m.SpeakerCluster.label)
     ).all()
+    speaker_by_id = {speaker.id: speaker for speaker, _ in speaker_items}
     speakers: list[dict[str, Any]] = []
-    for speaker in speaker_items:
-        segment = session.scalar(
-            select(m.SpeakerSegment)
-            .where(m.SpeakerSegment.speaker_id == speaker.id)
-            .order_by(m.SpeakerSegment.start_ms)
-        )
+    for speaker, segment in speaker_items:
         function_id = (
             speaker.confirmed_function_id or speaker.recommended_function_id
         )
@@ -1037,42 +1121,43 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             }
         )
 
-    observation_items = session.scalars(
-        select(m.RawIntentObservation)
-        .where(visible_observation_clause())
-        .order_by(m.RawIntentObservation.updated_at.desc())
-    ).all()
+    formal = m.FormalIntentStatus
+    formal_items = _summary_rows(session, select(
+        formal.id, formal.status_key, formal.customer_id, formal.technology_id, formal.generic_platform_id,
+        formal.customer_project_id, formal.function_id, formal.effective_at, formal.source_observation_ids,
+        formal.attitude_level, formal.change_note, formal.bottlenecks, formal.confirmed_by,
+        formal.version_no, formal.is_current,
+    ).order_by(formal.effective_at.desc(), formal.version_no.desc()))
+    stages = _AdoptionStages(session)
+    conflicts = _all_conflicts(observation_items, formal_items, stages.current)
+    paths = intent_paths(session, target_type="raw_intent_observation", targets=observation_items)
+    drafts = _platform_drafts(session, observations_by_id)
+    evidence_ids = {item.evidence_id for item in observation_items if item.evidence_id}
+    fragment = m.EvidenceFragment
+    fragments = {row.id: row for row in _summary_rows(session, select(
+        fragment.id, fragment.package_id, fragment.evidence_type, fragment.excerpt, fragment.locator,
+        fragment.page_no, fragment.frame_no,
+    ).where(fragment.id.in_(id_values(evidence_ids))))}
     evidence_by_id: dict[str, dict[str, Any]] = {}
     intents: list[dict[str, Any]] = []
     for observation in observation_items:
-        conflict_reasons = observation_conflicts(session, observation)
-        evidence = (
-            session.get(m.EvidenceFragment, observation.evidence_id)
-            if observation.evidence_id
-            else None
-        )
-        speaker = (
-            session.get(m.SpeakerCluster, observation.speaker_id)
-            if observation.speaker_id
-            else None
-        )
+        conflict_reasons = conflicts[observation.id]
+        evidence = fragments.get(observation.evidence_id)
+        speaker = speaker_by_id.get(observation.speaker_id)
         function = maps["functions"].get(observation.function_id)
         platform = maps["platforms"].get(observation.generic_platform_id)
-        platform_path = intent_path(
-            session,
-            target_type="raw_intent_observation",
-            target_id=observation.id,
-        )
+        platform_path = paths.get(observation.id)
         live_path = (platform_path or {}).get("path") or {}
         level2_path = live_path.get("level2") or {}
         level3_path = live_path.get("level3") or {}
-        platform_draft = public_platform_draft(session, observation.id)
+        platform_draft = drafts.get(observation.id)
         customer_project = maps["projects"].get(observation.customer_project_id)
         intent_status_map = {
             "已被后续版本取代": "已确认",
         }
         intent = {
             "id": observation.id,
+            "meetingId": observation.package_id,
             "customer": maps["customers"][observation.customer_id].display_name,
             "technology": maps["technologies"][observation.technology_id].name,
             "technologyId": observation.technology_id,
@@ -1145,9 +1230,22 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             ),
             "version": observation.version,
         }
+        # Only the current adoption decision from this meeting is binding.
+        # A pending platform may resolve to a different scope at confirmation.
+        if not platform_draft and observation.status in {"AI草稿", "待确认"}:
+            key = _adoption_key(observation)
+            package = package_by_id.get(observation.package_id)
+            if package and package.meeting_date >= stages.current_dates.get(key, date.min):
+                intent["adoptionScopeKey"] = key
+            if any(
+                source_id in observations_by_id
+                and observations_by_id[source_id].package_id == observation.package_id
+                for source_id in stages.current_sources.get(key, [])
+            ):
+                intent["meetingAdoptionStage"] = stages.current[key]
         intents.append(intent)
         if evidence and evidence.id not in evidence_by_id:
-            package = session.get(m.MeetingPackage, evidence.package_id)
+            package = package_by_id.get(evidence.package_id)
             source_type = {
                 "转写片段": "原始录音",
                 "会议纪要": "人工纪要",
@@ -1184,12 +1282,6 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
                 ),
             }
 
-    formal_items = session.scalars(
-        select(m.FormalIntentStatus).order_by(
-            m.FormalIntentStatus.effective_at.desc(),
-            m.FormalIntentStatus.version_no.desc(),
-        )
-    ).all()
     history: list[dict[str, Any]] = []
     for formal in formal_items:
         source_observation_id = (
@@ -1197,30 +1289,8 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
             if formal.source_observation_ids
             else ""
         )
-        source_observation = (
-            get_visible_observation(session, source_observation_id)
-            if source_observation_id
-            else None
-        )
-        adoption_key = "|".join(
-            [
-                formal.customer_id,
-                formal.technology_id,
-                formal.generic_platform_id or "-",
-                formal.customer_project_id or "-",
-            ]
-        )
-        adoption = session.scalar(
-            select(m.AdoptionStageState)
-            .where(
-                m.AdoptionStageState.status_key == adoption_key,
-                m.AdoptionStageState.effective_at <= formal.effective_at,
-            )
-            .order_by(
-                m.AdoptionStageState.effective_at.desc(),
-                m.AdoptionStageState.version_no.desc(),
-            )
-        )
+        source_observation = observations_by_id.get(source_observation_id)
+        adoption = stages.at(formal)
         history.append(
             {
                 "id": f"history-{formal.id}",
@@ -1248,9 +1318,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
                 or "产品规划负责人基于会议证据确认正式状态。",
                 "attitude": formal.attitude_level,
                 "blocker": "、".join(formal.bottlenecks or []) or "暂无明确卡点",
-                "adoptionStage": adoption.stage
-                if adoption
-                else "未明确／未进入",
+                "adoptionStage": adoption if adoption is not None else "未明确／未进入",
                 "actor": formal.confirmed_by,
                 "evidenceId": (
                     source_observation.evidence_id
@@ -1264,18 +1332,7 @@ def frontend_compat_dataset(session: Session) -> dict[str, Any]:
 
     platform_parent_ids: dict[str, set[str]] = {}
     function_parent_ids: dict[str, set[str]] = {}
-    relation_items = [
-        *session.scalars(
-            select(m.RawIntentObservation).where(
-                visible_observation_clause()
-            )
-        ).all(),
-        *session.scalars(
-            select(m.FormalIntentStatus).where(
-                m.FormalIntentStatus.is_current.is_(True)
-            )
-        ).all(),
-    ]
+    relation_items = [*observation_items, *(item for item in formal_items if item.is_current)]
     for relation in relation_items:
         if relation.generic_platform_id and relation.technology_id:
             platform_parent_ids.setdefault(

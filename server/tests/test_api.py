@@ -689,6 +689,32 @@ def test_data_scope_and_patch_unknown_fields_are_rejected(
     assert unsupported_patch.status_code == 422
 
 
+def test_bootstrap_only_locks_current_meeting_adoption_stage(client: TestClient) -> None:
+    first, rows = _create_analyzed_package(client, "首场阶段建议")
+    second, later_rows = _create_analyzed_package(client, "同范围另场建议")
+
+    def pending(package):
+        return [
+            row for row in client.get("/api/bootstrap").json()["intents"]
+            if row["meetingId"] == package["id"] and row["status"] == "待确认"
+        ]
+
+    for meeting, proposals, stage in [
+        (first, rows, "内部评估"), (second, later_rows, "确认导入"),
+    ]:
+        before = pending(meeting)
+        assert len(before) == 3 and len({row["adoptionScopeKey"] for row in before}) == 1
+        assert not any(row.get("meetingAdoptionStage") for row in before)
+        item = next(row for row in proposals if row["function"]["id"] == "function-product")
+        response = client.post(
+            f"/api/intent-observations/{item['id']}/confirm",
+            json={"version": item["version"], "attitude_level": 4, "adoption_stage": stage, "note": "已人工核对阶段"},
+        )
+        assert response.status_code == 200, response.text
+        assert {row["meetingAdoptionStage"] for row in pending(meeting)} == {stage}
+    assert not any(row.get("meetingAdoptionStage") for row in pending(first))
+
+
 @pytest.mark.xfail(
     reason="v3.0 合并遗留: v2.1 AI 快照审计/确认规则断言与 v2.2 数据流语义未完全对齐；"
     "需业务开发者核对确认规则与 seed 历史意向的交互",
@@ -850,3 +876,21 @@ def test_presenter_exposes_explainable_conflicts(client: TestClient) -> None:
     ]
     assert conflicted
     assert all(item["conflictReasons"] for item in conflicted)
+
+
+def test_task_polling_can_read_one_run_without_replaying_history(client):
+    package, _ = _create_analyzed_package(client, "多次分析进度")
+    url = f"/api/meeting-packages/{package['id']}"
+    before = client.get(f"{url}/tasks").json()
+    first = before["items"][0]["analysis_run_id"]
+    result = client.post(f"{url}/analyze", json={"force": True})
+    assert result.status_code == 202
+    second = result.json()["analysis_run"]["id"]
+    assert first != second
+    wait_for_analysis(client, package["id"], second)
+    all_tasks = client.get(f"{url}/tasks").json()
+    latest = client.get(f"{url}/tasks?latest_only=true").json()
+    assert latest["total"] == 8 and all_tasks["total"] == 16
+    assert latest["items"] == [item for item in all_tasks["items"] if item["analysis_run_id"] == second]
+    assert client.get(f"{url}/tasks?analysis_run_id={first}").json() == before
+    assert client.get(f"{url}/tasks?analysis_run_id=run-a-led").json() == {"items": [], "total": 0}

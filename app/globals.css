@@ -1464,6 +1464,11 @@ button {
   content: "";
 }
 
+.speaker-list-item:disabled {
+  cursor: not-allowed;
+  transform: none;
+}
+
 .speaker-list-item.is-merging {
   grid-template-columns: auto 40px minmax(0, 1fr) 18px;
 }
@@ -1738,12 +1743,18 @@ button {
   flex-direction: column;
 }
 
+.confirmation-principle .intent-review-summary {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .confirmation-principle strong {
   color: #234d72;
   font-size: 13px;
 }
 
-.confirmation-principle span {
+.confirmation-principle .intent-review-summary span {
   margin-top: 4px;
   color: #60768a;
   font-size: 11px;
@@ -1807,6 +1818,13 @@ button {
 .insights-table-card .ant-table-container {
   overflow: hidden;
   border-radius: 0 0 8px 8px;
+}
+
+.intent-batch-error {
+  margin: 0;
+  padding: 8px 16px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
 }
 
 .insights-table-card .intent-action-column {

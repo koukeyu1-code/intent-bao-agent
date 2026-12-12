@@ -14,12 +14,20 @@ from .media_processing import MediaProcessingUnavailable, slice_audio_segment
 def safe_speaker_audio_path(
     data_dir: Path, material: m.MaterialFile, package: m.MeetingPackage,
 ) -> Path | None:
-    if material.package_id != package.id or material.is_deleted or material.material_type not in {"录音", "录屏"}:
+    if material.material_type not in {"录音", "录屏"}:
+        return None
+    extensions = {".mp4"} if material.material_type == "录屏" else {".wav", ".mp3", ".m4a"}
+    if Path(material.relative_path).suffix.lower() not in extensions:
+        return None
+    return safe_material_path(data_dir, material, package)
+
+
+def safe_material_path(
+    data_dir: Path, material: m.MaterialFile, package: m.MeetingPackage,
+) -> Path | None:
+    if material.package_id != package.id or material.is_deleted:
         return None
     relative = Path(material.relative_path)
-    extensions = {".mp4"} if material.material_type == "录屏" else {".wav", ".mp3", ".m4a"}
-    if relative.suffix.lower() not in extensions:
-        return None
     source_dir = data_dir / "projects" / package.project_id / package.id / "source"
     if relative.is_absolute() or ".." in relative.parts or not source_dir.is_relative_to(data_dir / "projects"):
         return None
@@ -47,9 +55,11 @@ class _ClipResponse(FileResponse):
 
 
 def speaker_audio_response(
-    data_dir: Path, source: Path, segment: m.SpeakerSegment,
+    data_dir: Path, source: Path, segment: m.SpeakerSegment | m.EvidenceFragment,
 ) -> FileResponse:
     start, end = segment.start_ms, segment.end_ms
+    if start is None or end is None or not 0 <= start < end:
+        raise HTTPException(422, "片段的音频起止时间无效")
     temp = data_dir / "temp"
     if temp.is_symlink() or not temp.is_dir():
         raise HTTPException(503, "本地音频临时目录不可用")

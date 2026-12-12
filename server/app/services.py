@@ -43,6 +43,7 @@ from .media_processing import (
 )
 from .model_adapters import (
     INTENT_OUTPUT_TOKENS_PER_ITEM,
+    INTENT_PROMPT_VERSION,
     IntentModelAdapter,
     ModelAdapterError,
     ModelContext,
@@ -670,6 +671,10 @@ def _build_model_materials(
 
 
 def _master_data_for_model(session: Session) -> dict[str, list[dict[str, Any]]]:
+    owners = dict(session.execute(
+        select(m.PlatformVariant.generic_platform_id, m.PlatformVariant.technology_id)
+        .where(m.PlatformVariant.active.is_(True), m.PlatformVariant.mapping_status == "mapped")
+    ).all())
     aliases = session.scalars(
         select(m.Alias).where(m.Alias.active.is_(True))
     ).all()
@@ -687,6 +692,7 @@ def _master_data_for_model(session: Session) -> dict[str, list[dict[str, Any]]]:
                 "id": item.id,
                 "name": item.name,
                 "aliases": alias_map.get((entity_type, item.id), []),
+                **({"technology_id": owners[item.id]} if entity_type == "platform" and item.id in owners else {}),
             }
             for item in rows
         ]
@@ -708,7 +714,7 @@ def _master_data_for_model(session: Session) -> dict[str, list[dict[str, Any]]]:
                 session.scalars(
                     select(m.GenericPlatform)
                     .where(m.GenericPlatform.active.is_(True))
-                    .order_by(m.GenericPlatform.name)
+                    .order_by(m.GenericPlatform.name, m.GenericPlatform.id)
                 ).all()
             ),
         ),
@@ -1166,6 +1172,17 @@ def _extend_materials_with_derived(
     return combined
 
 
+def _alignment_batches(items, *, limit, fits):
+    # 普通短材料先整组校验，避免为每个前缀反复构造完整模型请求。
+    # 超长材料仍走原有分片流程，保留原件 ID、全文和偏移量。
+    groups = [items[start:start + limit] for start in range(0, len(items), limit)]
+    if all(fits(group) for group in groups):
+        return groups
+    return split_items_for_request(
+        items, text_key="text", fits=lambda group: len(group) <= limit and fits(group),
+    )
+
+
 def _run_alignment_stage(
     session: Session, stage_adapter, run: m.AnalysisRun, package: m.MeetingPackage,
     transcripts: list[m.TranscriptSegment], pages: list[m.PdfPageText],
@@ -1175,10 +1192,10 @@ def _run_alignment_stage(
                         "end_ms": row.end_ms, "speaker": row.speaker_label,
                         "text": row.text, "material_file_id": row.material_file_id}
                        for row in transcripts if row.text.strip()]
-    targets = ([{"id": row.id, "page_no": row.page_no, "text": row.text,
-                 "kind": "pages"} for row in pages if row.text.strip()]
-               + [{"id": row.id, "time_ms": row.time_ms, "text": row.ocr_text,
-                   "kind": "frames"} for row in frames if (row.ocr_text or "").strip()])
+    targets = ([{"id": row.id, "page_no": row.page_no, "text": row.text}
+                for row in pages if row.text.strip()]
+               + [{"id": row.id, "time_ms": row.time_ms, "text": row.ocr_text}
+                  for row in frames if (row.ocr_text or "").strip()])
     if stage_adapter is None or not segment_payload or not targets:
         _update_task(session, run, "资料对齐", status="不适用",
                      result_json={"alignments": 0, "reason": "无可用非空片段或页面"})
@@ -1186,10 +1203,8 @@ def _run_alignment_stage(
 
     def payload(segment_batch, target_batch):
         return {"segments": segment_batch,
-                "pages": [{k: v for k, v in row.items() if k != "kind"}
-                          for row in target_batch if row["kind"] == "pages"],
-                "frames": [{k: v for k, v in row.items() if k != "kind"}
-                           for row in target_batch if row["kind"] == "frames"]}
+                "pages": [row for row in target_batch if "page_no" in row],
+                "frames": [row for row in target_batch if "time_ms" in row]}
 
     def fits(segment_batch, target_batch):
         request = payload(segment_batch, target_batch)
@@ -1236,8 +1251,7 @@ def _run_alignment_stage(
         if len(segments) > 1:
             middle = len(segments) // 2
             return [{**request, "segments": group} for group in (segments[:middle], segments[middle:])]
-        candidates = ([{**row, "kind": "pages"} for row in request["pages"]]
-                      + [{**row, "kind": "frames"} for row in request["frames"]])
+        candidates = request["pages"] + request["frames"]
         if len(candidates) > 1:
             middle = len(candidates) // 2
             return [payload(segments, group) for group in (candidates[:middle], candidates[middle:])]
@@ -1249,6 +1263,9 @@ def _run_alignment_stage(
         session.commit()
         # Bound potential output as well as input, keeping every source and
         # revisiting page groups rather than dropping long documents.
+        segment_limit, pair_limit, context = _ALIGNMENT_MAX_SEGMENTS, None, _llm_num_ctx()
+        if hasattr(stage_adapter, "alignment_batch_limits"):
+            segment_limit, pair_limit, context = stage_adapter.alignment_batch_limits()
         windows: list[list[dict]] = []
         for item in sorted(segment_payload, key=lambda row: (row["start_ms"], row["id"])):
             if not windows or item["start_ms"] - windows[-1][0]["start_ms"] >= 180_000:
@@ -1257,10 +1274,10 @@ def _run_alignment_stage(
         for window in windows:
             _raise_if_analysis_cancel_requested(session, run)
             try:
-                segment_batches = split_items_for_request(
-                    window, text_key="text",
-                    fits=lambda items: len(items) <= _ALIGNMENT_MAX_SEGMENTS and fits(items, [])
-                    and estimate_tokens(json.dumps(items, ensure_ascii=False)) <= int(_llm_num_ctx() * 0.30),
+                segment_batches = _alignment_batches(
+                    window, limit=segment_limit,
+                    fits=lambda items: fits(items, [])
+                    and estimate_tokens(json.dumps(items, ensure_ascii=False)) <= int(context * 0.30),
                 )
             except ValueError:
                 requests.append((payload(window, targets), ModelAdapterError(
@@ -1269,9 +1286,17 @@ def _run_alignment_stage(
             for segment_batch in segment_batches:
                 _raise_if_analysis_cancel_requested(session, run)
                 try:
-                    target_batches = split_items_for_request(
-                        targets, text_key="text",
-                        fits=lambda items: len(items) <= _ALIGNMENT_MAX_TARGETS and fits(segment_batch, items),
+                    target_limit = _ALIGNMENT_MAX_TARGETS
+                    if pair_limit:
+                        # 二分优先按片段拆。预留 4 个叶批中的最大一批，
+                        # 使片段数不整除时也不会因舍入而挤占其他分支的重试次数。
+                        count = len(segment_batch)
+                        if count > 2:
+                            count = ((count + 3) // 4) * 4
+                        target_limit = max(1, pair_limit // count)
+                    target_batches = _alignment_batches(
+                        targets, limit=target_limit,
+                        fits=lambda items: fits(segment_batch, items),
                     )
                 except ValueError:
                     requests.append((payload(segment_batch, targets), ModelAdapterError(
@@ -1353,7 +1378,6 @@ def _run_alignment_stage(
                         reason=alignment.reason,
                     ))
                     persisted += 1
-                heartbeat({"phase": "received"}, force=True)
                 return True
 
             if planning_error is not None:
@@ -1361,9 +1385,11 @@ def _run_alignment_stage(
             elif execute_request(request):
                 completed += 1
             processed += 1
-            heartbeat({"phase": "processed"}, force=True)
+            # 成功的证据与下一次请求前的心跳一起提交，末批与完成状态一起提交。
+            # 跳过的分支和模型执行中的心跳仍即时写入。
         _update_task(session, run, "资料对齐", status="已完成",
                      result_json=summary())
+        session.commit()
     except _AnalysisCancellationRequested:
         raise
     except Exception as exc:
@@ -1379,6 +1405,52 @@ def _run_alignment_stage(
         raise DomainError(422, reason) from exc
 
 
+def _verbatim_speaker_prefix(hit: _QuoteMatch, quote: str) -> str | None:
+    """只取逐字引文所在行开头的署名，不能把半句、提到的人或模型猜测当作发言人。"""
+    item = hit.material
+    if item.get("type") not in {"人工纪要", "转写片段", "转写稿"} or "\n" in quote.strip():
+        return None
+    start = hit.char_offset - int(item.get("content_offset") or 0)
+    line_start = item["content"].rfind("\n", 0, start) + 1
+    if not line_start and (item.get("_column_offset") or item.get("content_offset")):
+        return None
+    prefix = item["content"][line_start:start].strip()
+    if item.get("type") == "转写片段":
+        prefix = re.sub(r"^\[\d+:\d+:\d+\.\d+-\d+:\d+:\d+\.\d+\]\s*", "", prefix)
+    label = re.fullmatch(r"([^:：\n]{1,200})[:：]", prefix)
+    return label[1].strip() if label else None
+
+
+def _explicit_attendee(
+    labels: list[str | None], attendees: list[dict], function_id: str | None,
+) -> dict | None:
+    if not labels or not labels[0] or len(set(labels)) != 1:
+        return None
+    candidates = [
+        row for row in attendees if row.get("display_name") and labels[0] in {
+            row["display_name"], (row.get("role") or "") + row["display_name"],
+        }
+    ]
+    if len(candidates) != 1 or not candidates[0].get("function_id"):
+        return None
+    person = candidates[0]
+    if function_id:
+        return person if person["function_id"] == function_id else None
+    # 模型漏掉职能时，只有原文同时写明角色和姓名才可从本场名册补齐。
+    if person.get("role") and labels[0] == person["role"] + person["display_name"]:
+        return person
+    return None
+
+
+def _meeting_attendees(session: Session, package_id: str) -> list[dict]:
+    attendee = m.MeetingAttendee
+    rows = session.execute(
+        select(attendee.display_name, attendee.role, attendee.organization, attendee.function_id)
+        .where(attendee.package_id == package_id)
+    ).mappings()
+    return [dict(row) for row in rows]
+
+
 def _run_identity_stage(
     session: Session,
     stage_adapter,
@@ -1386,6 +1458,7 @@ def _run_identity_stage(
     package: m.MeetingPackage,
     master_data: dict,
     speakers: list[m.SpeakerCluster],
+    source_labels: dict[str, str | None] | None = None,
 ) -> str | None:
     if stage_adapter is None or not speakers:
         _update_task(
@@ -1403,31 +1476,32 @@ def _run_identity_stage(
             m.RawIntentObservation.speaker_id.in_(speaker_ids),
         )
     ).all()
+    by_speaker: dict[str, list[m.RawIntentObservation]] = {}
+    for item in observations:
+        by_speaker.setdefault(item.speaker_id, []).append(item)
+    attendees = _meeting_attendees(session, package.id)
     segments = []
+    explicit = 0
     for speaker in speakers:
-        quotes = [
-            item.raw_quote for item in observations if item.speaker_id == speaker.id
-        ]
-        segments.append(
-            {
-                "id": speaker.id,
-                "speaker_label": speaker.label,
-                "text": "；".join(quotes[:3]) or speaker.recommended_name or speaker.label,
-            }
-        )
-    attendees = [
-        {
-            "display_name": item.display_name,
-            "role": item.role,
-            "organization": item.organization,
-            "function_id": item.function_id,
-        }
-        for item in session.scalars(
-            select(m.MeetingAttendee).where(
-                m.MeetingAttendee.package_id == package.id
-            )
-        ).all()
-    ]
+        if speaker.status == "已确认":
+            continue
+        rows = by_speaker.get(speaker.id, [])
+        # 只有全部引文的署名、名册及职能唯一且一致时才可省去二次推断，仍须人工确认。
+        labels = [(source_labels or {}).get(row.evidence_id) if row.function_id == speaker.recommended_function_id
+                  else None for row in rows]
+        person = (speaker.recommended_function_id and
+                  _explicit_attendee(labels, attendees, speaker.recommended_function_id))
+        if person:
+            speaker.recommended_name = person["display_name"]
+            speaker.recommended_role = person["role"]
+            speaker.recommended_organization = person["organization"]
+            explicit += 1
+            continue
+        segments.append({
+            "id": speaker.id, "speaker_label": speaker.label,
+            "text": "；".join(row.raw_quote for row in rows[:3]) or speaker.recommended_name or speaker.label,
+            "function_hint": speaker.recommended_function_id,
+        })
     recommendations = []
     warning = None
     try:
@@ -1438,7 +1512,7 @@ def _run_identity_stage(
             return estimate_tokens(json.dumps({"segments": items, "attendees": attendees,
                                                "master_data": master_data}, ensure_ascii=False)) < int(_llm_num_ctx() * .8) - 3_000
 
-        batches = split_items_for_request(segments, text_key="text", fits=fits)
+        batches = split_items_for_request(segments, text_key="text", fits=fits) if segments else []
         for index, batch in enumerate(batches, 1):
             _raise_if_analysis_cancel_requested(session, run)
             state = {"batch": index, "batches": len(batches), "completed_batches": index - 1,
@@ -1488,7 +1562,7 @@ def _run_identity_stage(
         reason = str(exc) if isinstance(exc, ModelAdapterError) else type(exc).__name__
         warning = f"身份推荐未完成（{reason}），请人工核对说话人。"
     _raise_if_analysis_cancel_requested(session, run)
-    applied = 0
+    applied = explicit
     for recommendation in recommendations:
         speaker = next(
             (item for item in speakers if item.label == recommendation.speaker_label),
@@ -1513,7 +1587,7 @@ def _run_identity_stage(
         run,
         "身份辅助匹配",
         status="已完成",
-        result_json={"recommendations": applied,
+        result_json={"recommendations": applied, "explicit_attendees": explicit,
                      **({"has_warnings": True, "warning": warning} if warning else {})},
     )
     return warning
@@ -2222,6 +2296,7 @@ def _persist_model_observations(
     adapter: IntentModelAdapter,
     material_file_ids: set[str] | None = None,
     source_reviews: list[dict] | None = None,
+    source_labels: dict[str, str | None] | None = None,
 ) -> tuple[int, int, list[str]]:
     observations = adapter_result.get("observations")
     if not isinstance(observations, list):
@@ -2233,13 +2308,16 @@ def _persist_model_observations(
             select(m.Technology.id).where(m.Technology.active.is_(True))
         ).all()
     )
-    platform_ids = set(
-        session.scalars(
-            select(m.GenericPlatform.id).where(
-                m.GenericPlatform.active.is_(True)
-            )
-        ).all()
-    )
+    # 旧版独立平台没有变体。已建树的叶子则必须有效且属于这条观察的技术。
+    platform_owners = dict(session.execute(
+        select(m.GenericPlatform.id, m.PlatformVariant.technology_id)
+        .outerjoin(m.PlatformVariant, m.PlatformVariant.generic_platform_id == m.GenericPlatform.id)
+        .where(
+            m.GenericPlatform.active.is_(True),
+            or_(m.PlatformVariant.id.is_(None),
+                m.PlatformVariant.active.is_(True) & (m.PlatformVariant.mapping_status == "mapped")),
+        )
+    ).all())
     function_ids = set(
         session.scalars(
             select(m.CustomerFunction.id).where(
@@ -2256,6 +2334,7 @@ def _persist_model_observations(
         ).all()
     )
     speakers_by_label = {item.label: item for item in existing_speakers}
+    attendees = None
     created = 0
     observation_speaker_ids: set[str] = set()
     unresolved: list[str] = []
@@ -2269,7 +2348,7 @@ def _persist_model_observations(
             continue
         quote = str(raw.get("quote") or "").strip()
         platform_id = raw.get("generic_platform_id")
-        if platform_id not in platform_ids:
+        if platform_id not in platform_owners or platform_owners[platform_id] not in (None, technology_id):
             platform_id = None
         function_id = raw.get("function_id")
         if function_id not in function_ids:
@@ -2302,9 +2381,18 @@ def _persist_model_observations(
         if source["material_file_id"] is None:
             unresolved.append(f"第{index}条证据无法关联原始材料文件")
             continue
+        label = _verbatim_speaker_prefix(match, quote)
+        if label and not raw["function_id"]:
+            if attendees is None:
+                attendees = _meeting_attendees(session, package.id)
+            person = _explicit_attendee([label], attendees, None)
+            if person and person["function_id"] in function_ids:
+                raw["function_id"] = person["function_id"]
         observation = _write_sourced_observation(
             session, package, run, raw, source, speakers_by_label, str(index), adapter.model_name)
         observation_speaker_ids.add(observation.speaker_id)
+        if source_labels is not None:
+            source_labels[observation.evidence_id] = label
         created += 1
     return len(observation_speaker_ids), created, unresolved
 
@@ -2429,6 +2517,7 @@ def _write_sourced_observation(
     snapshot = {
         "quote": quote,
         "technology_id": technology_id,
+        "generic_platform_id": platform_id,
         "function_id": function_id,
         "attitude_level": attitude,
         "adoption_stage": adoption_stage,
@@ -2440,7 +2529,7 @@ def _write_sourced_observation(
         "uncertainty_reason": raw.get("uncertainty_reason"),
         "analysis_run_id": run.id,
         "model_name": model_name,
-        "prompt_version": "intent-prompt-v2-ollama",
+        "prompt_version": INTENT_PROMPT_VERSION,
         "rule_version": "business-rule-v1",
     }
     observation = m.RawIntentObservation(
@@ -2463,7 +2552,7 @@ def _write_sourced_observation(
         status="待确认",
         uncertainty_reason=raw.get("uncertainty_reason"),
         model_name=model_name,
-        prompt_version="intent-prompt-v2-ollama",
+        prompt_version=INTENT_PROMPT_VERSION,
         ai_snapshot=snapshot,
     )
     session.add(observation)
@@ -3143,6 +3232,7 @@ def submit_analysis_run(
         model_name=adapter.model_name,
         material_fingerprint=fingerprint,
         force_source=force_source,
+        prompt_version="intent-prompt-v1" if adapter.name == "mock" else INTENT_PROMPT_VERSION,
         status="运行中",
         started_at=m.utcnow(),
     )
@@ -3464,6 +3554,7 @@ def execute_analysis_run(
                 key = (
                     " ".join(str(observation.get("quote") or "").split()),
                     str(observation.get("technology_id") or ""),
+                    str(observation.get("generic_platform_id") or ""),
                     str(observation.get("speaker_name") or ""),
                     observation.get("attitude_level"),
                     observation.get("function_id"),
@@ -3485,6 +3576,7 @@ def execute_analysis_run(
                 adapter_result["usage"] = merged_usage
             adapter_result["batches"] = len(batches)
             _raise_if_analysis_cancel_requested(session, run)
+            source_labels: dict[str, str | None] = {}
             speaker_count, observation_count, unresolved = (
                 _persist_model_observations(
                     session,
@@ -3495,8 +3587,13 @@ def execute_analysis_run(
                     adapter,
                     material_file_ids={item.id for item in files},
                     source_reviews=source_reviews,
+                    source_labels=source_labels,
                 )
             )
+            # 模型返回空数组和全部输出无法落到原件是两种情况。后者不可覆盖上次有效草稿。
+            rejected = len(unresolved) - len(source_reviews)
+            if rejected and not observation_count and not source_reviews:
+                raise DomainError(502, f"本轮意向全部未通过校验，未替换已有草稿。{unresolved[0]}")
             _update_task(
                 session,
                 run,
@@ -3506,6 +3603,7 @@ def execute_analysis_run(
                 result_json={
                     "observations": observation_count,
                     "evidence_source_review_count": len(source_reviews),
+                    "rejected_observation_count": rejected,
                     "batches": len(batches),
                     "mode": "分批分析",
                 },
@@ -3536,6 +3634,7 @@ def execute_analysis_run(
                 package,
                 master_data,
                 speakers,
+                source_labels=source_labels,
             )
             _raise_if_analysis_cancel_requested(session, run)
             session.commit()

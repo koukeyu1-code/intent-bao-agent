@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -9,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import models as m
+from .query_visibility import id_values
 from .taxonomy_excel import (
     combined_display_spec,
     normalize_menu_value,
@@ -1082,46 +1084,23 @@ def confirm_observation_platform(
     }
 
 
-def intent_path(
-    session: Session, *, target_type: str, target_id: str
-) -> dict[str, Any] | None:
-    """Read the newest immutable snapshot or a non-guessing legacy fallback."""
+def _snapshot_path(snapshot: m.IntentPlatformPathSnapshot) -> dict[str, Any]:
+    return {
+        "snapshotId": snapshot.id,
+        "versionNo": snapshot.version_no,
+        "mappingStatus": snapshot.mapping_status,
+        "platformVariantId": snapshot.platform_variant_id,
+        "genericPlatformId": snapshot.generic_platform_id,
+        "taxonomyRevision": snapshot.taxonomy_revision,
+        "path": dict(snapshot.path),
+    }
 
-    snapshot = session.scalar(
-        select(m.IntentPlatformPathSnapshot)
-        .where(
-            m.IntentPlatformPathSnapshot.target_type == target_type,
-            m.IntentPlatformPathSnapshot.target_id == target_id,
-        )
-        .order_by(m.IntentPlatformPathSnapshot.version_no.desc())
-    )
-    if snapshot is not None:
-        return {
-            "snapshotId": snapshot.id,
-            "versionNo": snapshot.version_no,
-            "mappingStatus": snapshot.mapping_status,
-            "platformVariantId": snapshot.platform_variant_id,
-            "genericPlatformId": snapshot.generic_platform_id,
-            "taxonomyRevision": snapshot.taxonomy_revision,
-            "path": dict(snapshot.path),
-        }
 
-    target: m.RawIntentObservation | m.FormalIntentStatus | None
-    if target_type == "raw_intent_observation":
-        target = session.get(m.RawIntentObservation, target_id)
-    elif target_type == "formal_intent_status":
-        target = session.get(m.FormalIntentStatus, target_id)
-    else:
-        raise TaxonomyServiceError("UNSUPPORTED_TARGET_TYPE", "不支持的意向路径目标类型")
-    if target is None or target.generic_platform_id is None:
-        return None
-
-    variant = session.scalar(
-        select(m.PlatformVariant).where(
-            m.PlatformVariant.generic_platform_id == target.generic_platform_id,
-            m.PlatformVariant.technology_id == target.technology_id,
-        )
-    )
+def _fallback_path(
+    session: Session,
+    target: m.RawIntentObservation | m.FormalIntentStatus,
+    variant: m.PlatformVariant | None,
+) -> dict[str, Any]:
     if variant is not None:
         return {
             "snapshotId": None,
@@ -1155,6 +1134,77 @@ def intent_path(
     }
 
 
+def intent_paths(
+    session: Session, *, target_type: str,
+    targets: Sequence[m.RawIntentObservation | m.FormalIntentStatus],
+) -> dict[str, dict[str, Any]]:
+    """Resolve the newest immutable paths and only look up variants for older rows."""
+    if not targets:
+        return {}
+    snapshot = m.IntentPlatformPathSnapshot
+    latest = (
+        select(snapshot.target_id, func.max(snapshot.version_no).label("version"))
+        .where(snapshot.target_type == target_type,
+               snapshot.target_id.in_(id_values(item.id for item in targets)))
+        .group_by(snapshot.target_id)
+        .subquery()
+    )
+    rows = session.scalars(
+        select(snapshot)
+        .join(latest, (snapshot.target_id == latest.c.target_id) & (snapshot.version_no == latest.c.version))
+        .where(snapshot.target_type == target_type)
+    )
+    paths = {row.target_id: _snapshot_path(row) for row in rows}
+    legacy = [item for item in targets if item.id not in paths and item.generic_platform_id is not None]
+    if legacy:
+        platform_ids = {item.generic_platform_id for item in legacy}
+        variants = {
+            (row.generic_platform_id, row.technology_id): row
+            for row in session.scalars(select(m.PlatformVariant).where(
+                m.PlatformVariant.generic_platform_id.in_(id_values(platform_ids))
+            ))
+        }
+        for item in legacy:
+            variant = variants.get((item.generic_platform_id, item.technology_id))
+            paths[item.id] = _fallback_path(session, item, variant)
+    return paths
+
+
+def intent_path(
+    session: Session, *, target_type: str, target_id: str
+) -> dict[str, Any] | None:
+    """Read the newest immutable snapshot or a non-guessing legacy fallback."""
+
+    snapshot = session.scalar(
+        select(m.IntentPlatformPathSnapshot)
+        .where(
+            m.IntentPlatformPathSnapshot.target_type == target_type,
+            m.IntentPlatformPathSnapshot.target_id == target_id,
+        )
+        .order_by(m.IntentPlatformPathSnapshot.version_no.desc())
+    )
+    if snapshot is not None:
+        return _snapshot_path(snapshot)
+
+    target: m.RawIntentObservation | m.FormalIntentStatus | None
+    if target_type == "raw_intent_observation":
+        target = session.get(m.RawIntentObservation, target_id)
+    elif target_type == "formal_intent_status":
+        target = session.get(m.FormalIntentStatus, target_id)
+    else:
+        raise TaxonomyServiceError("UNSUPPORTED_TARGET_TYPE", "不支持的意向路径目标类型")
+    if target is None or target.generic_platform_id is None:
+        return None
+
+    variant = session.scalar(
+        select(m.PlatformVariant).where(
+            m.PlatformVariant.generic_platform_id == target.generic_platform_id,
+            m.PlatformVariant.technology_id == target.technology_id,
+        )
+    )
+    return _fallback_path(session, target, variant)
+
+
 __all__ = [
     "TaxonomyServiceError",
     "begin_platform_review_write",
@@ -1164,6 +1214,7 @@ __all__ = [
     "confirm_observation_platform",
     "import_diff",
     "intent_path",
+    "intent_paths",
     "materialize_active_variants",
     "propose_observation_platform",
 ]

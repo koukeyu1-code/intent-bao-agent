@@ -127,6 +127,13 @@ def test_three_consecutive_timeouts_still_stop_the_material(pipeline, monkeypatc
     assert result["failed_segments"][0]["stopped_early"] is True
 
 
+def _split_batch_technology(pipeline):
+    technology = m.Technology(code="split", name="样机")
+    pipeline.session.add(technology)
+    pipeline.session.commit()
+    return technology.id
+
+
 def test_intent_output_limit_splits_batch_and_merges(pipeline, monkeypatch):
     """回归：意向批次输出超出 num_predict（output_limit）时，按材料项
     二分重试并合并观察，而不是整场分析硬失败。"""
@@ -134,6 +141,7 @@ def test_intent_output_limit_splits_batch_and_merges(pipeline, monkeypatch):
         pipeline.add_file(f"intent-split-{index}.wav")
     _install_diarization(monkeypatch)
     _install_asr(monkeypatch, FakeAsr(lambda path, **_kw: _transcript()))
+    technology_id = _split_batch_technology(pipeline)
     calls = []
 
     class SplitLimitIntent(FakeIntent):
@@ -142,7 +150,11 @@ def test_intent_output_limit_splits_batch_and_merges(pipeline, monkeypatch):
             calls.append(size)
             if size > 2:
                 raise ModelAdapterError("达到输出上限", category="output_limit")
-            return {"observations": [{"material_id": context.material_summaries[0]["id"]}]}
+            return {"observations": [
+                {"technology_id": technology_id, "source_ref": item["source_ref"],
+                 "quote": "保留这一段发言", "attitude_level": 3, "confidence": 0.85}
+                for item in context.material_summaries if item.get("type") == "转写片段"
+            ]}
 
     intent = SplitLimitIntent()
     assert pipeline.execute(intent).status == "已完成"
@@ -154,6 +166,10 @@ def test_intent_output_limit_splits_batch_and_merges(pipeline, monkeypatch):
     assert calls.count(1) == 4
     assert calls.count(2) == 4
     assert max(calls) == 6
+    # 四份原件各两段，即使逐字相同也不能跨原件或跨时间段去重。
+    evidence = pipeline.session.scalars(select(m.EvidenceFragment)).all()
+    assert len(evidence) == len({(row.material_file_id, row.start_ms) for row in evidence}) == 8
+    assert pipeline.run.result_summary["unresolved_count"] == 0
 
 
 def test_intent_output_limit_splits_single_material_text(pipeline, monkeypatch):
@@ -163,6 +179,7 @@ def test_intent_output_limit_splits_single_material_text(pipeline, monkeypatch):
     from test_media_completeness import _install_diarization, _install_asr, FakeAsr, FakeIntent, _transcript
     _install_diarization(monkeypatch)
     long_text = "客户明确要求样机验证。" * 400
+    technology_id = _split_batch_technology(pipeline)
     _install_asr(monkeypatch, FakeAsr(lambda path, **_kw: _transcript(long_text, duration_ms=30_000)))
     seen_lengths = []
 
@@ -176,7 +193,10 @@ def test_intent_output_limit_splits_single_material_text(pipeline, monkeypatch):
             seen_lengths.append(len(content))
             if len(content) > 2000:
                 raise ModelAdapterError("达到输出上限", category="output_limit")
-            return {"observations": [{"material_id": "minutes"}]}
+            return {"observations": [
+                {"technology_id": technology_id, "source_ref": transcript_items[0]["source_ref"],
+                 "quote": "客户明确要求样机验证。", "quote_occurrence": 1, "attitude_level": 5, "confidence": 0.9}
+            ]}
 
     intent = SingleItemLimitIntent()
     assert pipeline.execute(intent).status == "已完成"
@@ -185,6 +205,9 @@ def test_intent_output_limit_splits_single_material_text(pipeline, monkeypatch):
     assert min(seen_lengths) <= 2000
     assert max(seen_lengths) == seen_lengths[0]
     assert len(seen_lengths) >= 3  # 整批失败 + 至少两片成功
+    evidence = pipeline.session.scalars(select(m.EvidenceFragment)).all()
+    assert len(evidence) == len({row.locator for row in evidence}) == sum(n <= 2000 for n in seen_lengths)
+    assert pipeline.run.result_summary["unresolved_count"] == 0
 
 
 def test_dense_minutes_keep_repeated_quotes_at_their_own_lines(pipeline):
